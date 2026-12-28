@@ -1,43 +1,40 @@
 //! Thème et tailles partagées de l'interface DFWGHub.
 //!
-//! Adapté d'OpenLogi (`openlogi-desktop/src/ui/theme.rs`, MIT/Apache-2.0) :
-//! mêmes jetons de surface, mêmes rôles typographiques et mêmes couleurs
-//! d'accent, appliqués au thème « OpenLogi Light / Dark » embarqué.
+//! Palette sombre « bleu nuit » proche de DFW Audio Router et DFWOptimizer :
+//! surfaces en dégradé discret de bleu-gris, accent cyan, cartes à bordure
+//! fine et coins arrondis. Les jetons de base restent ceux du thème
+//! gpui-component embarqué (`themes/openlogi.json`, adapté d'OpenLogi).
 
-use gpui::{App, FontWeight, Hsla, Pixels, Rgba, Styled, Window, hsla, relative, rems, rgb};
-use gpui_kit::component::{
-    ActiveTheme as _, Theme, ThemeMode, ThemeRegistry, scroll::ScrollbarMode,
-};
+use gpui::{App, FontWeight, Hsla, Pixels, Rgba, Styled, hsla, relative, rems, rgb};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry};
 
-/// Bleu d'accent OpenLogi (#3B82F6).
-pub const ACCENT_BLUE: u32 = 0x003b_82f6;
+/// Accent de marque : cyan lumineux (#4FD1E8).
+pub const ACCENT_CYAN: u32 = 0x004f_d1e8;
 
 /// L'accent de marque sous forme de `Hsla`.
 pub fn accent() -> Hsla {
-    rgb(ACCENT_BLUE).into()
+    rgb(ACCENT_CYAN).into()
 }
 
-/// Couleurs d'état (fixes, lisibles sur fond clair comme sur fond sombre).
-pub const STATUS_CONNECTED: u32 = 0x0022_c55e;
-pub const STATUS_CONNECTING: u32 = 0x00ea_b308;
-pub const STATUS_OFFLINE: u32 = 0x006b_7280;
+/// Couleurs d'état.
+pub const STATUS_CONNECTED: u32 = 0x004a_de_80;
+pub const STATUS_CONNECTING: u32 = 0x00fb_bf24;
+pub const STATUS_OFFLINE: u32 = 0x0064_7085;
 
 /// Tailles communes à plusieurs composants.
-pub const HEADER_H: f32 = 48.;
-pub const FOOTER_H: f32 = 40.;
-pub const NAV_W: f32 = 224.;
-/// Hauteur des contrôles de formulaire (boutons, champs, onglets).
+pub const HEADER_H: f32 = 52.;
+pub const FOOTER_H: f32 = 28.;
+/// Hauteur des contrôles de formulaire (boutons, champs).
 pub const CONTROL_H: f32 = 30.;
 
 /// Espacements sémantiques (en rems pour suivre la taille de base de la fenêtre).
-pub const SCREEN_PAD: f32 = 1.25;
-pub const CARD_PAD: f32 = 1.0;
-pub const CARD_GAP: f32 = 0.75;
+pub const SCREEN_PAD: f32 = 0.875;
+pub const CARD_PAD: f32 = 0.75;
+pub const CARD_GAP: f32 = 0.5625;
 
-const OPENLOGI_THEME_JSON: &str = include_str!("../../themes/openlogi.json");
+const THEME_JSON: &str = include_str!("../../themes/openlogi.json");
 
-pub const OPENLOGI_LIGHT: &str = "OpenLogi Light";
-pub const OPENLOGI_DARK: &str = "OpenLogi Dark";
+pub const THEME_NAME: &str = "OpenLogi Dark";
 
 /// Contraste minimal WCAG pour du texte normal.
 const MIN_TEXT_CONTRAST: f32 = 4.5;
@@ -183,8 +180,7 @@ fn normalize_theme_accent(theme: &mut Theme) {
     theme.tokens.accent = fill.into();
 }
 
-/// Répare les contrastes trop faibles du thème actif. À appeler après chaque
-/// `Theme::change`, qui réinitialise tous les jetons depuis le fichier de thème.
+/// Répare les contrastes trop faibles du thème actif.
 pub fn normalize_theme_contrast(theme: &mut Theme) {
     normalize_theme_text_contrast(theme);
     normalize_theme_accent(theme);
@@ -203,91 +199,65 @@ pub fn palette(cx: &App) -> Palette {
         border: t.border,
         text_primary: t.foreground,
         text_muted: t.muted_foreground,
-        card_radius: t.radius * 1.5,
-        control_radius: t.radius,
+        card_radius: Pixels::from(14.),
+        control_radius: Pixels::from(9.),
         text_danger: legible_tint(t.danger, t.background, t.group_box),
     }
 }
 
-/// Enregistre le thème OpenLogi embarqué et applique le mode sombre par défaut.
-/// À appeler une fois après `gpui_kit::init`.
+/// Enregistre le thème embarqué et applique la palette sombre.
 pub fn init(cx: &mut App) {
     {
         let registry = ThemeRegistry::global_mut(cx);
-        if let Err(error) = registry.load_themes_from_str(OPENLOGI_THEME_JSON) {
-            eprintln!("DFWGHub : thème OpenLogi illisible : {error}");
+        if let Err(error) = registry.load_themes_from_str(THEME_JSON) {
+            eprintln!("DFWGHub : thème illisible : {error}");
         }
     }
-    let (light, dark) = {
+    let dark = {
         let registry = ThemeRegistry::global(cx);
-        let themes = registry.themes();
-        (
-            themes.get(OPENLOGI_LIGHT).cloned(),
-            themes.get(OPENLOGI_DARK).cloned(),
-        )
+        registry.themes().get(THEME_NAME).cloned()
     };
     {
         let theme = Theme::global_mut(cx);
-        if let Some(light) = light {
-            theme.light_theme = light;
-        }
         if let Some(dark) = dark {
             theme.dark_theme = dark;
         }
     }
     Theme::change(ThemeMode::Dark, None, cx);
     normalize_theme_contrast(Theme::global_mut(cx));
-    let mode = if cx.should_auto_hide_scrollbars() {
-        ScrollbarMode::Scrolling
-    } else {
-        ScrollbarMode::Always
-    };
-    Theme::set_scrollbar_mode(mode, cx);
-}
-
-/// Bascule entre les thèmes OpenLogi sombre et clair pour toutes les fenêtres.
-pub fn set_mode(dark: bool, window: &mut Window, cx: &mut App) {
-    let mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    Theme::change(mode, Some(window), cx);
-    normalize_theme_contrast(Theme::global_mut(cx));
-    cx.refresh_windows();
 }
 
 /// Teinte d'accent pour une ligne ou une puce sélectionnée.
 pub fn accent_tint() -> Hsla {
-    hsla(0.6, 0.9, 0.6, 0.12)
+    hsla(0.52, 0.82, 0.62, 0.13)
 }
 
 /// Teinte d'accent au survol d'un élément déjà sélectionné.
 pub fn accent_tint_hover() -> Hsla {
-    hsla(0.6, 0.9, 0.6, 0.18)
+    hsla(0.52, 0.82, 0.62, 0.19)
 }
 
 /// Teinte d'accent à l'appui sur un élément déjà sélectionné.
 pub fn accent_tint_active() -> Hsla {
-    hsla(0.6, 0.9, 0.6, 0.24)
+    hsla(0.52, 0.82, 0.62, 0.26)
 }
 
-/// Échelle typographique sémantique (inspirée d'OpenLogi).
+/// Échelle typographique sémantique compacte.
 pub trait Typography: Styled + Sized {
     fn text_heading(self) -> Self {
-        self.text_size(rems(1.25))
+        self.text_size(rems(1.125))
             .font_weight(FontWeight::SEMIBOLD)
             .line_height(relative(1.3))
     }
 
     fn text_subheading(self) -> Self {
-        self.text_size(rems(0.875))
+        self.text_size(rems(0.8125))
             .font_weight(FontWeight::SEMIBOLD)
             .line_height(relative(1.4))
     }
 
     fn text_body(self) -> Self {
-        self.text_size(rems(0.875)).line_height(relative(1.45))
+        self.text_size(rems(0.8125)).line_height(relative(1.45))
     }
 
     fn text_caption(self) -> Self {

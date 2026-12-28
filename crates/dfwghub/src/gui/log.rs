@@ -33,7 +33,7 @@ impl GHubApp {
         let content: AnyElement = if shared.logs.is_empty() {
             widgets::muted("Aucun événement pour le moment.", pal).into_any_element()
         } else {
-            let mut list = v_flex().w_full().gap_1();
+            let mut list = v_flex().w_full().gap(px(2.));
             for (index, entry) in shared.logs.iter().rev().enumerate() {
                 list = list.child(
                     h_flex()
@@ -41,9 +41,9 @@ impl GHubApp {
                         .items_start()
                         .gap_3()
                         .px(px(8.))
-                        .py(px(4.))
+                        .py(px(3.))
                         .rounded(pal.control_radius)
-                        .when(index % 2 == 1, |this| this.bg(pal.panel))
+                        .when(index % 2 == 1, |this| this.bg(pal.muted))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -79,7 +79,10 @@ impl GHubApp {
             .size_full()
             .gap_3()
             .child(header)
-            .child(Self::scroll_area("scroll-log", content))
+            .child(Self::scroll_area(
+                "scroll-log",
+                widgets::panel(pal, "Événements", "scroll-text", content),
+            ))
             .into_any_element()
     }
 }

@@ -22,6 +22,7 @@ use gpui::{
     ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, img,
     px,
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use logi_hid::DeviceSnapshot;
@@ -37,8 +38,8 @@ use crate::model::{self, Binding, DEFAULT_PROFILE, MacroStep, Profile};
 use crate::platform;
 
 /// Dimensions logiques de la scène « souris » (en px).
-const STAGE_W: f32 = 540.;
-const STAGE_H: f32 = 468.;
+const STAGE_W: f32 = 484.;
+const STAGE_H: f32 = 382.;
 
 /// Côté de la scène où est posée la carte d'action d'un contrôle.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,81 +82,81 @@ const CONTROL_SLOTS: [ControlSlot; 11] = [
         cid: 0x0050,
         name: "Clic gauche",
         native: "Clic gauche (bouton principal)",
-        hotspot: (222., 92.),
+        hotspot: (200., 80.),
         view: ControlView::Top,
         side: CalloutSide::Left,
-        card_top: 52.,
+        card_top: 38.,
     },
     ControlSlot {
         cid: 0x00C5,
         name: "G8",
         native: "Palier DPI suivant (bouton G8, en haut près du clic gauche)",
-        hotspot: (186., 100.),
+        hotspot: (169., 87.),
         view: ControlView::Top,
         side: CalloutSide::Left,
-        card_top: 140.,
+        card_top: 118.,
     },
     ControlSlot {
         cid: 0x00C6,
         name: "G7",
         native: "Palier DPI précédent (bouton G7, sous le bouton G8)",
-        hotspot: (183., 130.),
+        hotspot: (167., 113.),
         view: ControlView::Top,
         side: CalloutSide::Left,
-        card_top: 228.,
+        card_top: 198.,
     },
     ControlSlot {
         cid: 0x005B,
         name: "Inclinaison gauche",
         native: "Inclinaison de la molette vers la gauche (défilement horizontal)",
-        hotspot: (258., 123.),
+        hotspot: (232., 107.),
         view: ControlView::Top,
         side: CalloutSide::Left,
-        card_top: 316.,
+        card_top: 278.,
     },
     // ---------- Vue de dessus, colonne de droite ----------
     ControlSlot {
         cid: 0x0051,
         name: "Clic droit",
         native: "Clic droit (bouton secondaire)",
-        hotspot: (325., 100.),
+        hotspot: (290., 87.),
         view: ControlView::Top,
         side: CalloutSide::Right,
-        card_top: 52.,
+        card_top: 38.,
     },
     ControlSlot {
         cid: 0x0052,
         name: "Clic molette",
         native: "Clic central (appui sur la molette)",
-        hotspot: (284., 123.),
+        hotspot: (254., 107.),
         view: ControlView::Top,
         side: CalloutSide::Right,
-        card_top: 140.,
+        card_top: 118.,
     },
     ControlSlot {
         cid: 0x005D,
         name: "Inclinaison droite",
         native: "Inclinaison de la molette vers la droite (défilement horizontal)",
-        hotspot: (310., 123.),
+        hotspot: (277., 107.),
         view: ControlView::Top,
         side: CalloutSide::Right,
-        card_top: 228.,
+        card_top: 198.,
     },
     ControlSlot {
         cid: 0x00C4,
         name: "G9",
         native: "Profil suivant (bouton G9, sous la molette)",
-        hotspot: (291., 220.),
+        hotspot: (260., 191.),
         view: ControlView::Top,
         side: CalloutSide::Right,
-        card_top: 316.,
+        card_top: 278.,
     },
     // ---------- Vue de profil ----------
     ControlSlot {
         cid: 0x0056,
         name: "Palette avant (G5)",
         native: "Bouton avancer (X2) — palette latérale avant",
-        hotspot: (264., 127.),
+        hotspot: (237., 113.),
         view: ControlView::Side,
         side: CalloutSide::Left,
         card_top: 0.,
@@ -164,7 +165,7 @@ const CONTROL_SLOTS: [ControlSlot; 11] = [
         cid: 0x0053,
         name: "Palette arrière (G4)",
         native: "Bouton retour (X1) — palette latérale arrière",
-        hotspot: (334., 120.),
+        hotspot: (299., 106.),
         view: ControlView::Side,
         side: CalloutSide::Left,
         card_top: 0.,
@@ -173,7 +174,7 @@ const CONTROL_SLOTS: [ControlSlot; 11] = [
         cid: 0x00C3,
         name: "Pavé G",
         native: "Bouton du repose-pouce (maintien DPI Shift par défaut)",
-        hotspot: (208., 172.),
+        hotspot: (186., 153.),
         view: ControlView::Side,
         side: CalloutSide::Left,
         card_top: 0.,
@@ -181,14 +182,14 @@ const CONTROL_SLOTS: [ControlSlot; 11] = [
 ];
 
 /// Dimensions logiques de la scène « vue de profil » (en px).
-const SIDE_W: f32 = 540.;
-const SIDE_H: f32 = 252.;
+const SIDE_W: f32 = 484.;
+const SIDE_H: f32 = 232.;
 /// Emplacement du visuel de profil dans sa scène (px logiques). Le visuel
-/// recadré (700×302, fond transparent) est affiché à 500×216.
-const SIDE_IMG_X: f32 = 20.;
-const SIDE_IMG_Y: f32 = 28.;
-const SIDE_IMG_W: f32 = 500.;
-const SIDE_IMG_H: f32 = 216.;
+/// recadré (700×302, fond transparent) est affiché à 448×193.
+const SIDE_IMG_X: f32 = 18.;
+const SIDE_IMG_Y: f32 = 24.;
+const SIDE_IMG_W: f32 = 448.;
+const SIDE_IMG_H: f32 = 193.;
 
 /// Visuel officiel du G502 X PLUS, vue de profil (image fournie dans les
 /// assets, recadrée sur la souris et embarquée dans l'exécutable).
@@ -211,8 +212,8 @@ fn mouse_side_image() -> Arc<Image> {
 /// Le visuel officiel du G502 X PLUS (602×1000, fond transparent) est centré
 /// entre les deux colonnes de cartes ; les points chauds sont exprimés dans
 /// le repère de ce visuel puis convertis par `slot`.
-const MOUSE_W: f32 = 258.;
-const MOUSE_H: f32 = 428.;
+const MOUSE_W: f32 = 224.;
+const MOUSE_H: f32 = 372.;
 const MOUSE_X: f32 = (STAGE_W - MOUSE_W) / 2.;
 const MOUSE_Y: f32 = (STAGE_H - MOUSE_H) / 2.;
 
@@ -247,6 +248,7 @@ fn slot_card(
     profile: &Profile,
     selected_cid: u16,
     remap_active: bool,
+    card_w: f32,
     pal: Palette,
     cx: &mut Context<GHubApp>,
 ) -> Stateful<Div> {
@@ -277,12 +279,12 @@ fn slot_card(
     };
     div()
         .id(("callout", cid as usize))
-        .w(px(150.))
+        .w(px(card_w))
         .flex()
         .flex_col()
         .gap(px(2.))
-        .px(px(10.))
-        .py(px(8.))
+        .px(px(8.))
+        .py(px(6.))
         .rounded(pal.control_radius)
         .border_1()
         .border_color(if selected { accent } else { pal.border })
@@ -353,22 +355,22 @@ fn hotspot_pin(
         div()
             .bg(accent)
             .border_color(gpui::Hsla::white().opacity(0.85))
-            .child(div().size(px(7.)).rounded_full().bg(gpui::Hsla::white()))
+            .child(div().size(px(6.)).rounded_full().bg(gpui::Hsla::white()))
     } else {
         div()
             .bg(pal.panel)
             .border_color(pal.text_muted.opacity(0.65))
-            .child(div().size(px(7.)).rounded_full().bg(pal.text_muted))
+            .child(div().size(px(6.)).rounded_full().bg(pal.text_muted))
     };
     dot_style
         .id(("hotspot", cid as usize))
         .absolute()
-        .left(px(hx - 11.))
-        .top(px(hy - 11.))
+        .left(px(hx - 10.))
+        .top(px(hy - 10.))
         .flex()
         .items_center()
         .justify_center()
-        .size(px(22.))
+        .size(px(20.))
         .rounded_full()
         .border_2()
         .cursor_pointer()
@@ -381,9 +383,9 @@ fn selection_halo(slot: ControlSlot) -> Div {
     let accent = theme::accent();
     div()
         .absolute()
-        .left(px(sx - 19.))
-        .top(px(sy - 19.))
-        .size(px(38.))
+        .left(px(sx - 17.))
+        .top(px(sy - 17.))
+        .size(px(34.))
         .rounded_full()
         .bg(accent.opacity(0.20))
         .border_1()
@@ -533,28 +535,37 @@ impl GHubApp {
                 this.set_routing_enabled(checked, cx)
             }));
         let hook_status = if let Some(err) = &shared.hooks_error {
-            badge(cx, format!("Hook souris indisponible : {err}"), Tone::Danger)
+            badge(cx, format!("Hook : {err}"), Tone::Danger)
         } else if shared.hooks_active {
-            badge(cx, "Hook souris actif", Tone::Success)
+            badge(cx, "Hook actif", Tone::Success)
         } else {
-            badge(cx, "Hook souris en cours de démarrage…", Tone::Warning)
+            badge(cx, "Hook en cours…", Tone::Warning)
         };
 
-        let mut profile_row = h_flex()
+        let mut toolbar = h_flex()
             .w_full()
             .flex_wrap()
             .items_center()
             .gap_2()
+            .child(routing_toggle)
+            .child(
+                div()
+                    .text_body()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_primary)
+                    .child("Remappings"),
+            )
+            .child(div().w(px(1.)).h(px(18.)).bg(pal.border).mx(px(2.)))
             .child(
                 div()
                     .text_body()
                     .text_color(pal.text_muted)
-                    .child("Profil édité :"),
+                    .child("Profil :"),
             );
         for (index, name) in profile_names.iter().enumerate() {
             let selected = *name == self.profile_name;
             let name_owned = name.clone();
-            profile_row = profile_row.child(
+            toolbar = toolbar.child(
                 chip(("buttons-profile", index), name.clone(), selected, pal).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.select_profile_for_edit(name_owned.clone(), cx)
@@ -563,45 +574,25 @@ impl GHubApp {
             );
         }
         if shared.active_profile == self.profile_name {
-            profile_row = profile_row.child(badge(cx, "PROFIL ACTIF", Tone::Success));
+            toolbar = toolbar.child(badge(cx, "ACTIF", Tone::Success));
         } else {
             let profile_for_apply = self.profile_name.clone();
-            profile_row = profile_row
-                .child(
-                    control_button("buttons-make-active")
-                        .outline()
-                        .label("Rendre actif")
-                        .tooltip("Change le profil actif et applique ses réglages matériels")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_profile(profile_for_apply.clone(), cx)
-                        })),
-                )
-                .child(muted(
-                    format!("Profil actif : {}", shared.active_profile),
-                    pal,
-                ));
+            toolbar = toolbar.child(
+                control_button("buttons-make-active")
+                    .outline()
+                    .label("Rendre actif")
+                    .tooltip("Change le profil actif et applique ses réglages matériels")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_profile(profile_for_apply.clone(), cx)
+                    })),
+            );
         }
-
-        let mut status_row = h_flex()
-            .w_full()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .child(routing_toggle)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_body()
-                    .text_color(pal.text_primary)
-                    .child("Activer les remappings de boutons définis dans le profil actif"),
-            )
-            .child(hook_status);
+        toolbar = toolbar.child(div().flex_1().min_w(px(8.))).child(hook_status);
         if !platform::is_elevated() {
-            status_row = status_row.child(
+            toolbar = toolbar.child(
                 control_button("buttons-relaunch-admin")
                     .outline()
-                    .label("Redémarrer en administrateur")
+                    .label("Mode admin")
                     .tooltip("Relance DFWGHub avec les droits administrateur (invite UAC) : les clics réinjectés fonctionnent alors aussi vers les applications élevées comme DFWOptimizer et le remap n'est plus suspendu.")
                     .on_click(cx.listener(|this, _, _, cx| match platform::relaunch_as_admin() {
                         Ok(()) => {
@@ -615,13 +606,17 @@ impl GHubApp {
                     })),
             );
         }
-        let body = v_flex()
+        // Barre d'outils compacte sur une seule ligne.
+        div()
             .w_full()
-            .gap_2()
-            .child(status_row)
-            .child(profile_row);
-
-        panel(pal, "Remappings de boutons", "mouse-pointer-click", body)
+            .min_w_0()
+            .px(px(12.))
+            .py(px(7.))
+            .rounded(pal.card_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.panel)
+            .child(toolbar)
     }
 
     /// Sous-onglet « Boutons » : schéma de la souris + panneau d'action.
@@ -658,62 +653,190 @@ impl GHubApp {
             .find(|slot| slot.cid == self.buttons_selected)
             .unwrap_or(CONTROL_SLOTS[0]);
 
-        // ---------- Panneau gauche : état du remap + schéma ----------
-        let mut diagram = v_flex()
-            .w_full()
+        // ---------- Colonne gauche : liste des 11 boutons ----------
+        let mut list_body = v_flex().w_full().gap(px(1.));
+        for (view, view_label) in [
+            (ControlView::Top, "VUE DE DESSUS"),
+            (ControlView::Side, "VUE DE PROFIL"),
+        ] {
+            list_body = list_body.child(
+                div()
+                    .px(px(8.))
+                    .pt(px(3.))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text_muted)
+                    .child(view_label),
+            );
+            for slot in CONTROL_SLOTS.iter().copied().filter(|slot| slot.view == view) {
+                let cid = slot.cid;
+                let is_selected = cid == self.buttons_selected;
+                let remappable = slot_is_remappable(cid, remap_active);
+                let is_remapped = !matches!(
+                    profile.buttons.get(&cid),
+                    None | Some(Binding::Passthrough)
+                );
+                let (dot_size, dot_color) = if is_remapped {
+                    (7., theme::accent())
+                } else if remappable {
+                    (6., theme::accent().opacity(0.45))
+                } else {
+                    (5., pal.text_muted.opacity(0.45))
+                };
+                list_body = list_body.child(
+                    h_flex()
+                        .id(("button-list", cid as usize))
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(7.))
+                        .h(px(24.))
+                        .px(px(7.))
+                        .rounded(pal.control_radius)
+                        .when(is_selected, |this| this.bg(theme::accent_tint()))
+                        .cursor_pointer()
+                        .hover(move |style| {
+                            style.bg(if is_selected {
+                                theme::accent_tint_hover()
+                            } else {
+                                pal.control_hover
+                            })
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(dot_size))
+                                .rounded_full()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_body()
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_selected {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_muted
+                                })
+                                .child(slot.name),
+                        )
+                        .when(is_selected, |this| {
+                            this.child(
+                                icon("chevron-right")
+                                    .size_3()
+                                    .flex_shrink_0()
+                                    .text_color(theme::accent()),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_control(cid, cx))),
+                );
+            }
+        }
+        let mut left_col = v_flex()
+            .w(px(192.))
+            .flex_shrink_0()
             .gap_2()
-            .child(muted(
-                "Cliquez un point sur la souris (vue de dessus ou de profil) ou une carte d'action pour modifier ce bouton. Les 11 boutons physiques sont remappables : les palettes G4 (arrière) et G5 (avant) ainsi que le pavé G du repose-pouce se trouvent sur la vue de profil.",
-                pal,
-            ));
+            .child(panel(pal, "Boutons", "mouse", list_body));
+        // Messages d'état : le cas nominal actif est couvert par la légende.
         if !self.config.routing_enabled {
-            diagram = diagram.child(callout(
+            left_col = left_col.child(callout(
                 cx,
                 Tone::Warning,
-                "Remappings désactivés : les boutons suivent leur action native (ou celle du profil embarqué) tant que l'interrupteur « Activer les remappings » est éteint.",
+                "Remappings désactivés : action native des boutons.",
             ));
         } else if let Some(exe) = &shared.remap_suspended {
-            diagram = diagram.child(callout(
+            left_col = left_col.child(callout(
                 cx,
                 Tone::Warning,
                 format!(
-                    "Remap universel suspendu : {exe} est exécutée en administrateur et Windows y refuse les clics réinjectés. Les boutons suivent leur action native tant que cette application garde le focus ; le remap reprendra automatiquement ensuite. Pour garder le remap dans ces applications, utilisez « Redémarrer en administrateur »."
+                    "Remap suspendu : {exe} (administrateur) refuse les clics réinjectés. Les boutons suivent leur action native tant qu'elle garde le focus ; le remap reprend ensuite."
                 ),
             ));
-        } else if remap_active {
-            diagram = diagram.child(callout(
-                cx,
-                Tone::Success,
-                "Remap universel actif : les boutons remappés passent par l'espion 0x8110 (muets côté firmware), les autres restent en entrée HID directe — sans hook ni réinjection.",
-            ));
-        } else if let Some(err) = &shared.remap_error {
-            diagram = diagram.child(callout(
-                cx,
-                Tone::Danger,
-                format!(
-                    "Remap universel impossible : {err}. Seuls les canaux du hook souris (clic molette, X1, X2) restent modifiables sur ce périphérique."
-                ),
-            ));
-        } else {
-            diagram = diagram.child(callout(
-                cx,
-                Tone::Info,
-                "Remap universel en attente du périphérique (espion de boutons 0x8110)…",
-            ));
+        } else if !remap_active {
+            if let Some(err) = &shared.remap_error {
+                left_col = left_col.child(callout(
+                    cx,
+                    Tone::Danger,
+                    format!(
+                        "Remap universel impossible : {err}. Seuls les canaux du hook (clic molette, X1, X2) restent modifiables."
+                    ),
+                ));
+            } else {
+                left_col = left_col.child(callout(
+                    cx,
+                    Tone::Info,
+                    "Remap universel en attente du périphérique (espion de boutons 0x8110)…",
+                ));
+            }
         }
-        diagram = diagram
-            .child(
-                h_flex()
-                    .w_full()
+
+        // ---------- Colonne centrale : schéma (dessus ou profil) ----------
+        let mut segmented = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.page);
+        for (index, label) in ["Dessus", "Profil"].iter().enumerate() {
+            let side = index == 1;
+            let active = self.buttons_diagram_side == side;
+            segmented = segmented.child(
+                div()
+                    .id(("diagram-view", index))
+                    .flex()
+                    .items_center()
                     .justify_center()
-                    .child(self.buttons_stage(shared, profile, cx)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_center()
-                    .child(self.buttons_side_stage(shared, profile, cx)),
+                    .h(px(24.))
+                    .px(px(12.))
+                    .rounded(px(7.))
+                    .text_size(px(12.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    })
+                    .when(active, |this| this.bg(theme::accent_tint()))
+                    .cursor_pointer()
+                    .hover(move |style| {
+                        style.bg(if active {
+                            theme::accent_tint_hover()
+                        } else {
+                            pal.control_hover
+                        })
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.buttons_diagram_side != side {
+                            this.buttons_diagram_side = side;
+                            cx.notify();
+                        }
+                    }))
+                    .child(*label),
             );
+        }
+        let stage: AnyElement = if self.buttons_diagram_side {
+            self.buttons_side_stage(shared, profile, cx).into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .justify_center()
+                .child(self.buttons_stage(shared, profile, cx))
+                .into_any_element()
+        };
         let mut legend = h_flex()
             .w_full()
             .flex_wrap()
@@ -756,12 +879,37 @@ impl GHubApp {
                     .child(muted("Firmware uniquement (non interceptable)", pal)),
             );
         }
-        if snap.simulated {
-            legend = legend.child(badge(cx, "SIMULATEUR — matériel simulé", Tone::Warning));
-        }
-        diagram = diagram.child(legend);
+        let mut diagram_panel = v_flex()
+            .w_full()
+            .min_w_0()
+            .rounded(pal.card_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.panel)
+            .p(px(theme::CARD_PAD * 16.))
+            .gap(px(theme::CARD_GAP * 16.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("mouse").size_4().text_color(theme::accent().opacity(0.85)))
+                    .child(
+                        div()
+                            .text_subheading()
+                            .text_color(pal.text_primary)
+                            .child("Schéma des boutons"),
+                    )
+                    .child(div().flex_1())
+                    .when(snap.simulated, |this| {
+                        this.child(badge(cx, "SIMULATEUR", Tone::Warning))
+                    })
+                    .child(segmented),
+            )
+            .child(stage)
+            .child(legend);
         if !extras.is_empty() {
-            diagram = diagram.child(muted(
+            diagram_panel = diagram_panel.child(muted(
                 format!(
                     "Autres contrôles signalés par le périphérique (hors schéma) : {}.",
                     extras.join(", ")
@@ -769,9 +917,8 @@ impl GHubApp {
                 pal,
             ));
         }
-        let diagram_panel = panel(pal, "Schéma des boutons", "mouse", diagram);
 
-        // ---------- Panneau droit : action du bouton sélectionné ----------
+        // ---------- Colonne droite : action du bouton sélectionné ----------
         let current = profile
             .buttons
             .get(&selected.cid)
@@ -791,11 +938,13 @@ impl GHubApp {
         h_flex()
             .w_full()
             .items_start()
-            .gap_3()
-            .child(div().flex_1().min_w_0().child(diagram_panel))
-            .child(div().w(px(330.)).flex_shrink_0().child(detail_panel))
+            .gap(px(10.))
+            .child(left_col)
+            .child(div().flex_shrink_0().w(px(STAGE_W + 26.)).child(diagram_panel))
+            .child(div().flex_1().min_w_0().child(detail_panel))
             .into_any_element()
     }
+
 
     /// Scène « souris » : visuel officiel du G502 X PLUS + cartes d'action et
     /// points chauds cliquables des boutons de la vue de dessus.
@@ -826,10 +975,10 @@ impl GHubApp {
 
         // ---------- Cartes d'action des boutons de la vue de dessus ----------
         for slot in CONTROL_SLOTS.iter().copied().filter(|slot| slot.view == ControlView::Top) {
-            let card = slot_card(slot, profile, selected_cid, remap_active, pal, cx);
+            let card = slot_card(slot, profile, selected_cid, remap_active, 138., pal, cx);
             let card = match slot.side {
-                CalloutSide::Left => card.absolute().left(px(10.)).top(px(slot.card_top)),
-                CalloutSide::Right => card.absolute().right(px(10.)).top(px(slot.card_top)),
+                CalloutSide::Left => card.absolute().left(px(8.)).top(px(slot.card_top)),
+                CalloutSide::Right => card.absolute().right(px(8.)).top(px(slot.card_top)),
             };
             stage = stage.child(card);
         }
@@ -899,7 +1048,7 @@ impl GHubApp {
         // ---------- Cartes d'action sous le visuel de profil ----------
         let mut cards = h_flex().w_full().justify_center().gap_2();
         for slot in CONTROL_SLOTS.iter().copied().filter(|slot| slot.view == ControlView::Side) {
-            cards = cards.child(slot_card(slot, profile, selected_cid, remap_active, pal, cx));
+            cards = cards.child(slot_card(slot, profile, selected_cid, remap_active, 156., pal, cx));
         }
 
         v_flex().w_full().items_center().gap_2().child(stage).child(cards)
@@ -934,6 +1083,9 @@ impl GHubApp {
         }
         if reported {
             badges = badges.child(badge(cx, "HID++", Tone::Info));
+        }
+        if remappable && !self.config.routing_enabled {
+            badges = badges.child(badge(cx, "REMAP EN PAUSE", Tone::Warning));
         }
         body = body.child(
             h_flex()
@@ -980,13 +1132,7 @@ impl GHubApp {
         );
 
         if remappable {
-            if !self.config.routing_enabled {
-                body = body.child(callout(
-                    cx,
-                    Tone::Warning,
-                    "Remappings désactivés : cette action ne sera pas appliquée tant que l'interrupteur « Activer les remappings » est éteint.",
-                ));
-            } else if !remap_active {
+            if self.config.routing_enabled && !remap_active {
                 let message = match &shared.remap_error {
                     Some(err) => format!(
                         "Remap universel inactif : {err}. Seuls le clic molette (0x0052), le bouton retour (0x0053) et le bouton avancer (0x0056) passent par le hook souris sur ce périphérique."
@@ -1176,10 +1322,16 @@ impl GHubApp {
         panel(pal, "Action du bouton", "square-pen", body)
     }
 
-    /// Sélectionne un contrôle dans le schéma (point chaud ou carte d'action).
+    /// Sélectionne un contrôle (point chaud, carte d'action ou liste) et
+    /// affiche la vue du schéma (dessus ou profil) où il se trouve.
     fn select_control(&mut self, cid: u16, cx: &mut Context<Self>) {
-        if self.buttons_selected != cid {
-            self.buttons_selected = cid;
+        let changed = self.buttons_selected != cid;
+        let prev_side = self.buttons_diagram_side;
+        self.buttons_selected = cid;
+        if let Some(slot) = CONTROL_SLOTS.iter().find(|slot| slot.cid == cid) {
+            self.buttons_diagram_side = slot.view == ControlView::Side;
+        }
+        if changed || prev_side != self.buttons_diagram_side {
             cx.notify();
         }
     }
@@ -1202,7 +1354,7 @@ impl GHubApp {
         let macro_input = self.input(
             "macro_new",
             self.new_macro_name.clone(),
-            "nom de la nouvelle macro",
+            "Nom de la macro",
             window,
             cx,
         );
@@ -1217,7 +1369,7 @@ impl GHubApp {
                     control_button("macro-create")
                         .outline()
                         .icon(icon("plus"))
-                        .label("Créer la macro")
+                        .label("Créer")
                         .on_click(cx.listener(|this, _, window, cx| this.create_macro(window, cx))),
                 ),
         );
@@ -1261,7 +1413,7 @@ impl GHubApp {
         let editor_panel: Div = if self.config.macros.is_empty() {
             panel(
                 pal,
-                "",
+                "Étapes de la macro",
                 "file-text",
                 muted(
                     "Créez une macro à gauche pour en éditer les étapes.",

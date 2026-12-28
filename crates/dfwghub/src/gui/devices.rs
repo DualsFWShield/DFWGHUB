@@ -2,16 +2,14 @@
 //! profils embarqués.
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::theme::{self, Typography as _};
-use super::widgets::{
-    self, Tone, badge, callout, control_button, kv_row, muted, panel, progress_bar,
-};
+use super::widgets::{self, Tone, badge, callout, chip, kv_row, muted, panel, progress_bar};
 use super::{GHubApp, device_title};
 use crate::engine::{Command, SharedState};
 
@@ -39,7 +37,7 @@ impl GHubApp {
         };
         let mut identity = v_flex()
             .w_full()
-            .gap_2()
+            .gap_1()
             .child(kv_row(
                 pal,
                 "Nom HID++",
@@ -109,14 +107,20 @@ impl GHubApp {
                     .text_color(pal.text_muted)
                     .child(label)
             };
-            let mut table = v_flex().w_full().gap_1().child(
+            let mut table = v_flex().w_full().gap(px(1.)).child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .px(px(6.))
                     .child(div().w(px(52.)).flex_shrink_0().child(col_header("ID")))
                     .child(div().flex_1().min_w_0().child(col_header("FONCTION")))
-                    .child(div().w(px(76.)).flex_shrink_0().child(col_header("INDEX"))),
+                    .child(
+                        h_flex()
+                            .w(px(62.))
+                            .flex_shrink_0()
+                            .justify_end()
+                            .child(col_header("INDEX")),
+                    ),
             );
             for (index, feature) in snap.features.iter().enumerate() {
                 table = table.child(
@@ -125,7 +129,7 @@ impl GHubApp {
                         .items_center()
                         .gap_2()
                         .px(px(6.))
-                        .py(px(3.))
+                        .py(px(2.))
                         .rounded(pal.control_radius)
                         .when(index % 2 == 1, |this| this.bg(pal.muted))
                         .child(
@@ -147,9 +151,10 @@ impl GHubApp {
                                 .child(feature.name.clone()),
                         )
                         .child(
-                            div()
-                                .w(px(76.))
+                            h_flex()
+                                .w(px(62.))
                                 .flex_shrink_0()
+                                .justify_end()
                                 .font_family(widgets::MONO)
                                 .text_caption()
                                 .text_color(pal.text_muted)
@@ -177,16 +182,21 @@ impl GHubApp {
                             .w_full()
                             .max_w(px(360.))
                             .gap_1()
-                            .child(progress_bar(pal, percent as f32 / 100.0, bar_color))
                             .child(
-                                div()
-                                    .text_body()
-                                    .text_color(pal.text_primary)
-                                    .child(format!(
-                                        "{} — {} ({} %)",
-                                        battery.level_label, battery.status_label, percent
-                                    )),
-                            ),
+                                h_flex()
+                                    .w_full()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(20.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(format!("{percent} %")),
+                                    )
+                                    .child(muted(battery.status_label.clone(), pal)),
+                            )
+                            .child(progress_bar(pal, percent as f32 / 100.0, bar_color)),
                     );
                 } else {
                     col = col.child(
@@ -272,32 +282,33 @@ impl GHubApp {
                     .gap_2()
                     .pt(px(2.))
                     .child(
-                        control_button("onboard-host")
-                            .outline()
-                            .label("Mode logiciel (hôte)")
-                            .tooltip("Rend la main au logiciel : DPI, SmartShift et boutons pilotés par DFWGHub")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let device = this.device_idx;
-                                this.engine.send(Command::SetOnboard {
-                                    device,
-                                    profile: None,
-                                });
-                                cx.notify();
-                            })),
+                        chip(
+                            "onboard-host",
+                            "Mode logiciel (hôte)",
+                            !onboard.onboard_mode,
+                            pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let device = this.device_idx;
+                            this.engine.send(Command::SetOnboard {
+                                device,
+                                profile: None,
+                            });
+                            cx.notify();
+                        })),
                     );
                 for header in &onboard.headers {
                     if header.sector <= 255 {
                         let sector = header.sector as u8;
+                        let selected =
+                            onboard.onboard_mode && onboard.active_profile == Some(sector);
                         let label = format!(
                             "Embarqué {} ({})",
                             header.sector,
                             if header.enabled { "actif" } else { "inactif" }
                         );
                         buttons_row = buttons_row.child(
-                            control_button(("onboard-sector", header.sector as usize))
-                                .outline()
-                                .label(label)
-                                .tooltip("Active ce profil stocké dans la mémoire de la souris (via le firmware)")
+                            chip(("onboard-sector", header.sector as usize), label, selected, pal)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let device = this.device_idx;
                                     this.engine.send(Command::SetOnboard {
@@ -317,33 +328,13 @@ impl GHubApp {
             }
         };
 
-        let columns = h_flex()
-            .w_full()
-            .items_start()
+        // Trois colonnes : identité + batterie, fonctions HID++, mémoire
+        // embarquée. Tout tient dans la fenêtre dès l'ouverture.
+        let mut right_col = v_flex()
+            .flex_1()
+            .min_w_0()
             .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_3()
-                    .child(panel(pal, "Identité", "info", identity))
-                    .child(panel(pal, "Fonctions HID++ 2.0", "list-restart", features_content)),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_3()
-                    .child(panel(pal, "Batterie", "battery-charging", battery_content))
-                    .child(panel(
-                        pal,
-                        "Profils embarqués (mémoire interne)",
-                        "hard-drive",
-                        onboard_content,
-                    )),
-            );
-
-        let mut scroll_content = v_flex().w_full().gap_3().child(columns);
+            .child(panel(pal, "Profils embarqués", "hard-drive", onboard_content));
         if !snap.errors.is_empty() {
             let mut list = v_flex().w_full().gap_1();
             for error in &snap.errors {
@@ -354,13 +345,33 @@ impl GHubApp {
                         .child(format!("• {error}")),
                 );
             }
-            scroll_content = scroll_content.child(panel(
+            right_col = right_col.child(panel(
                 pal,
                 "Avertissements de lecture",
                 "triangle-alert",
                 list,
             ));
         }
+        let columns = h_flex()
+            .w_full()
+            .items_start()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .child(panel(pal, "Identité", "info", identity))
+                    .child(panel(pal, "Batterie", "battery-charging", battery_content)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .child(panel(pal, "Fonctions HID++ 2.0", "list-restart", features_content)),
+            )
+            .child(right_col);
 
         let mut header = v_flex()
             .flex_shrink_0()
@@ -379,7 +390,7 @@ impl GHubApp {
             .size_full()
             .gap_3()
             .child(header)
-            .child(Self::scroll_area("scroll-devices", scroll_content))
+            .child(Self::scroll_area("scroll-devices", columns))
             .into_any_element()
     }
 }

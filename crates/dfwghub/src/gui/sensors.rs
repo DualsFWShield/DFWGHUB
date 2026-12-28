@@ -2,8 +2,8 @@
 //! SmartShift / crantage de la molette.
 
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::slider::Slider;
@@ -54,17 +54,34 @@ impl GHubApp {
                     entity.update(cx, |state, cx| state.set_value(dpi.x as f32, window, cx));
                 }
                 let mut col = v_flex().w_full().gap_2().child(
-                    div()
-                        .text_body()
-                        .text_color(pal.text_primary)
-                        .child(format!(
-                            "Actuel : {} DPI · défaut : {} · plage : {}–{} DPI",
-                            dpi.x,
-                            dpi.default_x
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| "?".to_string()),
-                            dpi.min(),
-                            dpi.max()
+                    h_flex()
+                        .w_full()
+                        .items_baseline()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_baseline()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(20.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.text_primary)
+                                        .child(dpi.x.to_string()),
+                                )
+                                .child(muted("DPI", pal)),
+                        )
+                        .child(muted(
+                            format!(
+                                "Défaut {} · {}–{} DPI",
+                                dpi.default_x
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "?".to_string()),
+                                dpi.min(),
+                                dpi.max()
+                            ),
+                            pal,
                         )),
                 );
                 if let Some(lod) = dpi.lod {
@@ -100,22 +117,30 @@ impl GHubApp {
                     .w_full()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(muted("Raccourcis :", pal));
+                    .gap(px(6.));
                 for preset in [400u16, 800, 1600, 3200, 6400, 12800, 25600] {
                     if (dpi.min()..=dpi.max()).contains(&preset) {
                         presets_row = presets_row.child(
-                            control_button(("dpi-preset", preset as usize))
-                                .outline()
-                                .label(preset.to_string())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_dpi_preset(preset, window, cx)
-                                })),
+                            chip(
+                                ("dpi-preset", preset as usize),
+                                preset.to_string(),
+                                preset == dpi.x,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_dpi_preset(preset, window, cx)
+                            })),
                         );
                     }
                 }
                 col = col
-                    .child(presets_row)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(muted("Raccourcis", pal))
+                            .child(presets_row),
+                    )
                     .child(muted(
                         format!(
                             "{} valeurs prises en charge entre {} et {} DPI. La valeur est envoyée telle quelle : utilisez un pas accepté par le capteur.",
@@ -157,6 +182,10 @@ impl GHubApp {
         let stages_panel_content = v_flex()
             .w_full()
             .gap_2()
+            .child(muted(
+                "Paliers parcourus par l'action « Palier DPI suivant ».",
+                pal,
+            ))
             .child(stages_content)
             .child(
                 h_flex()
@@ -191,13 +220,7 @@ impl GHubApp {
                     .w_full()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_body()
-                            .text_color(pal.text_muted)
-                            .child("Choisir :"),
-                    );
+                    .gap(px(6.));
                 for (index, hz) in rate.supported_hz.iter().enumerate() {
                     let hz = *hz;
                     let selected = hz == rate.current_hz;
@@ -217,10 +240,18 @@ impl GHubApp {
                     .w_full()
                     .gap_2()
                     .child(
-                        div()
-                            .text_body()
-                            .text_color(pal.text_primary)
-                            .child(format!("Actuel : {} Hz", rate.current_hz)),
+                        h_flex()
+                            .w_full()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(format!("{} Hz", rate.current_hz)),
+                            )
+                            .child(muted("Actuel", pal)),
                     )
                     .child(row)
                     .child(muted(
@@ -269,15 +300,18 @@ impl GHubApp {
                     .w_full()
                     .gap_2()
                     .child(
-                        div()
-                            .text_body()
-                            .text_color(pal.text_primary)
-                            .child(format!(
-                                "Actuel : {} (mode {}), seuil {}",
-                                shift.mode_label(),
-                                shift.mode,
-                                shift.threshold
-                            )),
+                        h_flex()
+                            .w_full()
+                            .items_baseline()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_subheading()
+                                    .text_color(pal.text_primary)
+                                    .child(shift.mode_label()),
+                            )
+                            .child(muted(format!("Seuil : {}", shift.threshold), pal)),
                     );
                 if let Some(torque) = shift.torque {
                     col = col.child(muted(format!("Couple (lecture seule) : {torque}"), pal));
@@ -367,28 +401,42 @@ impl GHubApp {
             }
         };
 
-        let content = v_flex()
+        // Deux colonnes : DPI + paliers à gauche, taux + SmartShift à droite.
+        let content = h_flex()
             .w_full()
+            .items_start()
             .gap_3()
-            .child(panel(pal, "Sensibilité DPI", "gauge", dpi_content))
-            .child(panel(
-                pal,
-                "Paliers de cyclage (action « Palier DPI suivant »)",
-                "list-restart",
-                stages_panel_content,
-            ))
-            .child(panel(
-                pal,
-                "Taux de rapport (interrogation de la souris)",
-                "timer",
-                rate_content,
-            ))
-            .child(panel(
-                pal,
-                "SmartShift (embrayage de la molette)",
-                "settings-2",
-                ss_content,
-            ));
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .child(panel(pal, "Sensibilité DPI", "gauge", dpi_content))
+                    .child(panel(
+                        pal,
+                        "Paliers de cyclage",
+                        "list-restart",
+                        stages_panel_content,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .child(panel(
+                        pal,
+                        "Taux de rapport",
+                        "timer",
+                        rate_content,
+                    ))
+                    .child(panel(
+                        pal,
+                        "SmartShift (molette)",
+                        "settings-2",
+                        ss_content,
+                    )),
+            );
 
         v_flex()
             .size_full()

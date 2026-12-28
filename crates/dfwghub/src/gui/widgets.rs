@@ -64,16 +64,15 @@ pub fn tone_colors(cx: &App, tone: Tone) -> (Hsla, Hsla) {
     }
 }
 
-/// Badge texte compact (statut, origine, rôle d'un bouton).
+/// Badge texte compact en pilule (statut, origine, rôle d'un bouton).
 pub fn badge(cx: &App, label: impl Into<SharedString>, tone: Tone) -> Div {
     let (fg, bg) = tone_colors(cx, tone);
-    let pal = theme::palette(cx);
     h_flex()
         .flex_shrink_0()
         .items_center()
+        .h(px(20.))
         .px(px(8.))
-        .py(px(2.))
-        .rounded(pal.control_radius)
+        .rounded_full()
         .bg(bg)
         .text_caption()
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -103,7 +102,7 @@ pub fn panel(
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(icon_name).size_4().text_color(pal.text_muted))
+                    .child(icon(icon_name).size_4().text_color(theme::accent().opacity(0.85)))
                     .child(
                         div()
                             .text_subheading()
@@ -128,11 +127,11 @@ pub fn callout(cx: &App, tone: Tone, text: impl Into<SharedString>) -> Div {
         .w_full()
         .items_start()
         .gap_2()
-        .px(px(12.))
-        .py(px(9.))
+        .px(px(10.))
+        .py(px(7.))
         .rounded(pal.control_radius)
         .border_1()
-        .border_color(fg.opacity(0.35))
+        .border_color(fg.opacity(0.30))
         .bg(bg)
         .child(icon(icon_name).size_4().flex_shrink_0().text_color(fg))
         .child(
@@ -153,7 +152,7 @@ pub fn kv_row(pal: Palette, key: impl Into<SharedString>, value: impl IntoElemen
         .gap_3()
         .child(
             div()
-                .w(px(150.))
+                .w(px(108.))
                 .flex_shrink_0()
                 .text_body()
                 .text_color(pal.text_muted)
@@ -194,17 +193,22 @@ pub fn chip(
         .items_center()
         .justify_center()
         .gap_1()
-        .h(px(28.))
-        .px(px(10.))
+        .h(px(26.))
+        .px(px(9.))
         .rounded(pal.control_radius)
         .border_1()
-        .border_color(if selected { theme::accent() } else { pal.border })
+        .border_color(if selected {
+            theme::accent().opacity(0.65)
+        } else {
+            pal.border
+        })
         .bg(if selected {
             theme::accent_tint()
         } else {
             pal.control
         })
-        .text_body()
+        .text_size(px(12.5))
+        .line_height(relative(1.2))
         .font_weight(if selected {
             gpui::FontWeight::SEMIBOLD
         } else {
@@ -222,7 +226,7 @@ pub fn progress_bar(pal: Palette, fraction: f32, color: Hsla) -> Div {
     let fraction = fraction.clamp(0.0, 1.0);
     div()
         .w_full()
-        .h(px(8.))
+        .h(px(6.))
         .rounded_full()
         .bg(pal.muted)
         .overflow_hidden()

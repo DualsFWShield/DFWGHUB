@@ -10,7 +10,9 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 
 use super::theme::{self, Typography as _};
-use super::widgets::{self, chip, control_button, control_input, icon, kv_row, muted, panel, toggle};
+use super::widgets::{
+    self, Tone, badge, chip, control_button, control_input, icon, muted, panel, toggle,
+};
 use super::{GHubApp, SliderKind};
 use crate::engine::SharedState;
 
@@ -26,13 +28,51 @@ impl GHubApp {
         let current_dpi = snap.as_ref().and_then(|s| s.dpi.as_ref()).map(|d| d.x);
         let device_count = shared.snapshots.len();
 
-        // ---------- Bascule automatique ----------
+        // ---------- Bascule automatique (bandeau compact) ----------
+        let stat_pill = |label: &'static str, value: String, accent: bool| {
+            h_flex()
+                .flex_shrink_0()
+                .h(px(26.))
+                .px(px(10.))
+                .items_center()
+                .gap(px(6.))
+                .rounded(pal.control_radius)
+                .border_1()
+                .border_color(if accent {
+                    theme::accent().opacity(0.65)
+                } else {
+                    pal.border
+                })
+                .bg(if accent {
+                    theme::accent_tint()
+                } else {
+                    pal.control
+                })
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(pal.text_muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if accent {
+                            theme::accent()
+                        } else {
+                            pal.text_primary
+                        })
+                        .child(value),
+                )
+        };
         let auto_content = v_flex()
             .w_full()
             .gap_2()
             .child(
                 h_flex()
                     .w_full()
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .child(
@@ -49,42 +89,35 @@ impl GHubApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(200.))
                             .text_body()
                             .text_color(pal.text_primary)
-                            .child("Basculer de profil quand une application associée passe au premier plan"),
-                    ),
+                            .child("Basculer de profil selon l'application au premier plan"),
+                    )
+                    .child(stat_pill(
+                        "Fenêtre active",
+                        shared
+                            .foreground_exe
+                            .clone()
+                            .unwrap_or_else(|| "—".to_string()),
+                        false,
+                    ))
+                    .child(stat_pill(
+                        "Profil actif",
+                        shared.active_profile.clone(),
+                        true,
+                    )),
             )
-            .child(kv_row(
-                pal,
-                "Fenêtre active",
-                SharedString::from(
-                    shared
-                        .foreground_exe
-                        .clone()
-                        .unwrap_or_else(|| "—".to_string()),
-                ),
-            ))
-            .child(kv_row(
-                pal,
-                "Profil actif",
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::accent())
-                    .child(shared.active_profile.clone()),
-            ))
             .child(muted(
-                "Le nom de l'exécutable au premier plan est comparé au champ « Application » de chaque profil (sans tenir compte de la casse ni du suffixe .exe). Sans correspondance, le profil « default » redevient actif. L'application des réglages matériels se fait sur le premier périphérique détecté ; les liaisons de boutons suivent le profil actif.",
+                "L'exécutable au premier plan est comparé au champ « Application » de chaque profil (sans casse ni suffixe .exe) ; sans correspondance, le profil « default » redevient actif. Les réglages matériels s'appliquent au premier périphérique détecté ; les liaisons de boutons suivent le profil actif.",
                 pal,
             ));
 
         // ---------- Colonne gauche : liste des profils ----------
         let mut list = v_flex().w_full().gap_1();
         for (index, profile) in self.config.profiles.clone().iter().enumerate() {
+            let is_active = shared.active_profile == profile.name;
             let mut tags: Vec<String> = Vec::new();
-            if shared.active_profile == profile.name {
-                tags.push("actif".to_string());
-            }
             if profile.is_default() {
                 tags.push("défaut".to_string());
             }
@@ -109,14 +142,18 @@ impl GHubApp {
                 .id(SharedString::from(format!("profile-row-{index}")))
                 .w_full()
                 .min_w_0()
-                .flex_wrap()
                 .items_center()
                 .gap_2()
+                .overflow_hidden()
                 .px(px(10.))
-                .py(px(6.))
+                .py(px(5.))
                 .rounded(pal.control_radius)
                 .border_1()
-                .border_color(if selected { theme::accent() } else { pal.border })
+                .border_color(if selected {
+                    theme::accent().opacity(0.65)
+                } else {
+                    pal.border
+                })
                 .bg(if selected {
                     theme::accent_tint()
                 } else {
@@ -151,10 +188,18 @@ impl GHubApp {
             if !tags.is_empty() {
                 row = row.child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_caption()
                         .text_color(pal.text_muted)
-                        .child(format!("— {}", tags.join(" · "))),
+                        .truncate()
+                        .child(tags.join(" · ")),
                 );
+            } else {
+                row = row.child(div().flex_1());
+            }
+            if is_active {
+                row = row.child(badge(cx, "ACTIF", Tone::Success));
             }
             list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
                 this.select_profile_for_edit(name_owned.clone(), cx)
@@ -194,16 +239,16 @@ impl GHubApp {
                             .outline()
                             .label("Créer")
                             .on_click(cx.listener(|this, _, window, cx| this.create_profile(window, cx))),
+                    )
+                    .child(
+                        control_button("profile-delete")
+                            .danger()
+                            .icon(icon("x"))
+                            .label("Supprimer")
+                            .disabled(!removable)
+                            .tooltip("Supprime le profil sélectionné (le profil par défaut est protégé). Ses liaisons et réglages sont perdus.")
+                            .on_click(cx.listener(|this, _, _, cx| this.remove_selected_profile(cx))),
                     ),
-            )
-            .child(
-                control_button("profile-delete")
-                    .danger()
-                    .icon(icon("x"))
-                    .label("Supprimer le profil sélectionné")
-                    .disabled(!removable)
-                    .tooltip("Le profil par défaut ne peut pas être supprimé. Les liaisons et réglages du profil sont perdus.")
-                    .on_click(cx.listener(|this, _, _, cx| this.remove_selected_profile(cx))),
             );
 
         // ---------- Colonne droite : éditeur du profil sélectionné ----------

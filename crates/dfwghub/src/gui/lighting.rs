@@ -2,14 +2,15 @@
 //! expérimentale reprise du comportement public de Solaar.
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, rgb,
+    AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px, relative, rgb,
 };
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{h_flex, v_flex};
 
-use super::theme::{self, Typography as _};
-use super::widgets::{self, Tone, callout, chip, control_button, control_input, muted, panel};
+use super::theme::{self, Palette, Typography as _};
+use super::widgets::{self, Tone, callout, control_button, control_input, muted, panel};
 use super::GHubApp;
 use crate::engine::SharedState;
 use crate::model::{self, RgbSetting};
@@ -23,6 +24,68 @@ const PRESETS: [(&str, [u8; 3]); 7] = [
     ("Blanc", [255, 255, 255]),
     ("Éteint", [0, 0, 0]),
 ];
+
+fn color_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    color: [u8; 3],
+    selected: bool,
+    pal: Palette,
+) -> Stateful<Div> {
+    let hover = if selected {
+        theme::accent_tint_hover()
+    } else {
+        pal.control_hover
+    };
+    let active = if selected {
+        theme::accent_tint_active()
+    } else {
+        pal.control_active
+    };
+    let swatch = rgb(((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32);
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .h(px(26.))
+        .px(px(6.))
+        .rounded(pal.control_radius)
+        .border_1()
+        .border_color(if selected {
+            theme::accent().opacity(0.65)
+        } else {
+            pal.border
+        })
+        .bg(if selected {
+            theme::accent_tint()
+        } else {
+            pal.control
+        })
+        .text_size(px(12.5))
+        .line_height(relative(1.2))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(pal.text_primary)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(active))
+        .child(
+            div()
+                .size(px(8.))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .border_color(pal.text_muted.opacity(0.45))
+                .bg(swatch),
+        )
+        .child(label.into())
+}
 
 impl GHubApp {
     pub(super) fn lighting_view(
@@ -60,35 +123,27 @@ impl GHubApp {
             setting.zone = setting.zone.min(max_zone);
         }
 
-        let mut header = v_flex()
+        let header = v_flex()
             .flex_shrink_0()
             .w_full()
-            .gap_2()
             .child(self.view_title("Éclairage", pal));
-        if snap.simulated {
-            header = header.child(callout(
-                cx,
-                Tone::Warning,
-                "Mode démo : la commande est envoyée au simulateur interne, aucune LED réelle n'est pilotée.",
-            ));
-        }
 
-        let mut body = v_flex().w_full().gap_2().child(callout(
-            cx,
-            Tone::Warning,
-            "Séquence d'écriture expérimentale, reprise du comportement public de Solaar (SetSWControl puis effet de zone). Séquence acquittée par la G502 X PLUS réelle (couleur appliquée puis « Rendre la main au firmware » pour revenir à l'éclairage embarqué). Réveillez la souris avant d'appliquer si elle est en veille.",
-        ));
+        // ---------- Colonne droite : état de l'éclairage ----------
+        let mut info_col = v_flex().w_full().gap_2();
+        let mut body = v_flex().w_full().gap_3();
         match &snap.rgb {
             None => {
-                body = body.child(
-                    div()
-                        .text_body()
-                        .text_color(pal.text_muted)
-                        .child("Non pris en charge (RGB_EFFECTS 0x8071 absente de la table de fonctions)."),
-                );
+                info_col = info_col.child(muted(
+                    "Non pris en charge (RGB_EFFECTS 0x8071 absente de la table de fonctions).",
+                    pal,
+                ));
+                body = body.child(muted(
+                    "Le pilotage de la couleur est indisponible tant que le périphérique n'expose pas RGB_EFFECTS.",
+                    pal,
+                ));
             }
             Some(info) => {
-                body = body.child(
+                info_col = info_col.child(
                     div()
                         .text_body()
                         .text_color(pal.text_primary)
@@ -98,7 +153,7 @@ impl GHubApp {
                         )),
                 );
                 if info.readable {
-                    body = body.child(muted(
+                    info_col = info_col.child(muted(
                         format!(
                             "Mode courant : {} · dernière couleur connue : {}",
                             info.mode,
@@ -109,7 +164,7 @@ impl GHubApp {
                         pal,
                     ));
                 } else {
-                    body = body.child(muted(
+                    info_col = info_col.child(muted(
                         "Lecture de l'état RGB indisponible : seules les écritures sont tentées.",
                         pal,
                     ));
@@ -140,12 +195,12 @@ impl GHubApp {
                                 div()
                                     .text_body()
                                     .text_color(pal.text_muted)
-                                    .child("Couleur (hexadécimal) :"),
+                                    .child("Couleur :"),
                             )
                             .child(div().w(px(124.)).child(control_input(&hex_input)))
                             .child(
                                 div()
-                                    .size(px(26.))
+                                    .size(px(theme::CONTROL_H))
                                     .flex_shrink_0()
                                     .rounded(pal.control_radius)
                                     .border_1()
@@ -165,21 +220,25 @@ impl GHubApp {
                         .w_full()
                         .flex_wrap()
                         .items_center()
-                        .gap_2()
-                        .child(muted("Préréglages :", pal));
+                        .gap(px(5.));
                     for (index, (name, color)) in PRESETS.iter().enumerate() {
                         let color = *color;
                         let selected = setting.color == color;
                         presets = presets.child(
-                            chip(("rgb-preset", index), *name, selected, pal).on_click(
-                                cx.listener(move |this, _, window, cx| {
+                            color_chip(("rgb-preset", index), *name, color, selected, pal)
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.set_rgb_preset(color, window, cx)
-                                }),
-                            ),
+                                })),
                         );
                     }
                     body = body
-                        .child(presets)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(muted("Préréglages", pal))
+                                .child(presets),
+                        )
                         .child(
                             h_flex()
                                 .w_full()
@@ -211,12 +270,35 @@ impl GHubApp {
             }
         }
 
-        let content = v_flex().w_full().gap_3().child(panel(
-            pal,
-            "Couleur de zone — fonction HID++ 0x8071 (expérimental)",
-            "palette",
-            body,
+        info_col = info_col.child(callout(
+            cx,
+            Tone::Warning,
+            "Séquence d'écriture expérimentale, reprise du comportement public de Solaar (SetSWControl puis effet de zone). Séquence acquittée par la G502 X PLUS réelle (couleur appliquée puis « Rendre la main au firmware » pour revenir à l'éclairage embarqué). Réveillez la souris avant d'appliquer si elle est en veille.",
         ));
+        if snap.simulated {
+            info_col = info_col.child(callout(
+                cx,
+                Tone::Warning,
+                "Mode démo : la commande est envoyée au simulateur interne, aucune LED réelle n'est pilotée.",
+            ));
+        }
+
+        let content = h_flex()
+            .w_full()
+            .items_start()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(panel(pal, "Couleur de zone", "palette", body)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(panel(pal, "État de l'éclairage", "lightbulb", info_col)),
+            );
 
         v_flex()
             .size_full()

@@ -199,7 +199,7 @@ impl GHubApp {
             ));
 
         // ---------- État de la mise à jour ----------
-        let mut status_content = v_flex().w_full().gap_3();
+        let mut status_content = v_flex().w_full().gap_2();
         match &status {
             UpdateStatus::Idle => {
                 status_content =
@@ -333,8 +333,10 @@ impl GHubApp {
         let checking = matches!(status, UpdateStatus::Checking);
         let mut actions = h_flex()
             .w_full()
+            .flex_wrap()
             .gap_2()
             .items_center()
+            .pt(px(2.))
             .child(
                 control_button("update-check")
                     .outline()
@@ -358,14 +360,14 @@ impl GHubApp {
             pal,
         ));
 
-        v_flex()
-            .size_full()
+        let columns = h_flex()
+            .w_full()
+            .items_start()
             .gap_3()
-            .child(header)
-            .child(Self::scroll_area(
-                "scroll-updates",
+            .child(
                 v_flex()
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .gap_3()
                     .child(version_panel)
                     .child(panel(
@@ -373,14 +375,20 @@ impl GHubApp {
                         "Dépôt GitHub des releases",
                         "github",
                         repo_content,
-                    ))
-                    .child(panel(
-                        pal,
-                        "Mise à jour",
-                        "circle-arrow-up",
-                        status_content,
                     )),
-            ))
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(panel(pal, "Mise à jour", "circle-arrow-up", status_content)),
+            );
+
+        v_flex()
+            .size_full()
+            .gap_3()
+            .child(header)
+            .child(Self::scroll_area("scroll-updates", columns))
             .into_any_element()
     }
 }

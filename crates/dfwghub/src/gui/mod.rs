@@ -38,14 +38,14 @@ use crate::platform::{self, PlatformHandle};
 use crate::update::{self, UpdateStatus};
 
 use self::theme::{Palette, Typography as _};
-use self::widgets::{Tone, badge, callout, chip, control_button, icon, tone_colors};
+use self::widgets::{Tone, badge, callout, control_button, icon, tone_colors};
 
 const TABS: [(Tab, &str, &str); 7] = [
     (Tab::Devices, "Périphériques", "mouse"),
-    (Tab::Sensors, "Capteurs & molette", "gauge"),
-    (Tab::Buttons, "Boutons & macros", "mouse-pointer-click"),
+    (Tab::Sensors, "Capteurs", "gauge"),
+    (Tab::Buttons, "Boutons", "mouse-pointer-click"),
     (Tab::Lighting, "Éclairage", "palette"),
-    (Tab::Profiles, "Profils & applications", "app-window"),
+    (Tab::Profiles, "Profils", "app-window"),
     (Tab::Log, "Journal", "scroll-text"),
     (Tab::Updates, "Mises à jour", "download"),
 ];
@@ -148,7 +148,7 @@ impl Runtime {
         });
         let options = WindowOptions {
             window_bounds: Some(bounds),
-            window_min_size: Some(size(px(980.), px(660.))),
+            window_min_size: Some(size(px(1080.), px(720.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("DFWGHub".into()),
                 ..Default::default()
@@ -340,7 +340,6 @@ pub struct GHubApp {
     demo: bool,
     config: Config,
     tab: Tab,
-    dark: bool,
     device_idx: usize,
     notice: Option<String>,
     // Saisies persistantes (clé → état) et abonnements associés.
@@ -361,6 +360,7 @@ pub struct GHubApp {
     // Onglet Boutons & macros.
     buttons_section: usize,
     buttons_selected: u16,
+    buttons_diagram_side: bool,
     profile_name: String,
     macro_idx: usize,
     new_macro_name: String,
@@ -419,7 +419,6 @@ impl GHubApp {
             demo,
             config,
             tab,
-            dark: true,
             device_idx,
             notice: tray_error.map(|err| {
                 format!(
@@ -440,6 +439,7 @@ impl GHubApp {
             ss_threshold: 25,
             buttons_section: 0,
             buttons_selected: 0x0052,
+            buttons_diagram_side: false,
             profile_name,
             macro_idx: 0,
             new_macro_name: String::new(),
@@ -468,7 +468,6 @@ impl GHubApp {
             demo,
             config,
             tab: Tab::Log,
-            dark: true,
             device_idx: 0,
             notice: Some(
                 message.unwrap_or_else(|| "L'interface n'a pas pu démarrer correctement.".to_string()),
@@ -487,6 +486,7 @@ impl GHubApp {
             ss_threshold: 25,
             buttons_section: 0,
             buttons_selected: 0x0052,
+            buttons_diagram_side: false,
             profile_name: DEFAULT_PROFILE.to_string(),
             macro_idx: 0,
             new_macro_name: String::new(),
@@ -1203,7 +1203,7 @@ impl GHubApp {
             self.config.macros.push(MacroDef::new(id, name));
             self.macro_idx = self.config.macros.len() - 1;
             self.new_macro_name.clear();
-            self.set_input_if_changed("macro_new", "", "nom de la nouvelle macro", window, cx);
+            self.set_input_if_changed("macro_new", "", "Nom de la macro", window, cx);
             self.step_sync_sig.clear();
             self.commit();
         }
@@ -1466,48 +1466,108 @@ impl GHubApp {
 
     fn top_bar(&mut self, shared: &SharedState, cx: &mut Context<Self>) -> Div {
         let pal = theme::palette(cx);
-        let mut bar = h_flex()
-            .h(px(theme::HEADER_H))
+        // Marque : pastille arrondie cyan + nom, dans l'esprit de DFW Audio Router.
+        let brand = h_flex()
             .flex_shrink_0()
-            .w_full()
-            .px(px(20.))
-            .gap_3()
             .items_center()
-            .border_b_1()
-            .border_color(pal.border)
-            .bg(pal.page)
+            .gap_2()
             .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .items_baseline()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_heading()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::accent())
-                            .child("DFWGHub"),
-                    )
-                    .child(
-                        div()
-                            .text_caption()
-                            .text_color(pal.text_muted)
-                            .child("pilote Logitech HID++ 2.0"),
-                    ),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(pal.control_radius)
+                    .border_1()
+                    .border_color(theme::accent().opacity(0.35))
+                    .bg(theme::accent_tint())
+                    .child(icon("mouse").size_4().text_color(theme::accent())),
+            )
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.text_primary)
+                    .child("DFWGHub"),
             );
 
-        if self.demo {
-            bar = bar.child(badge(cx, "DÉMO · périphérique simulé", Tone::Warning));
-        } else if shared.phase == EnginePhase::Discovering {
-            bar = bar.child(badge(cx, "Recherche de périphériques…", Tone::Info));
-        } else if shared.snapshots.is_empty() {
-            bar = bar.child(badge(cx, "AUCUN PÉRIPHÉRIQUE", Tone::Danger));
-        } else {
-            bar = bar.child(badge(cx, "MATÉRIEL HID++ 2.0", Tone::Success));
+        // Navigation en pilules : les 7 sections tiennent dans l'en-tête.
+        let mut nav = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.panel);
+        for (index, (tab, label, icon_name)) in TABS.iter().enumerate() {
+            let selected = self.tab == *tab;
+            nav = nav.child(
+                div()
+                    .id(("nav-item", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .px(px(9.))
+                    .rounded(pal.control_radius)
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    })
+                    .when(selected, |this| this.bg(theme::accent_tint()))
+                    .hover(move |style| {
+                        if selected {
+                            style.bg(theme::accent_tint_hover())
+                        } else {
+                            style.bg(pal.control_hover)
+                        }
+                    })
+                    .active(move |style| {
+                        if selected {
+                            style.bg(theme::accent_tint_active())
+                        } else {
+                            style.bg(pal.control_active)
+                        }
+                    })
+                    .child(
+                        icon(icon_name)
+                            .size(px(15.))
+                            .text_color(if selected {
+                                theme::accent()
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                    .child(*label)
+                    .when(
+                        *tab == Tab::Updates
+                            && matches!(self.update_status, UpdateStatus::Available(_)),
+                        |this| {
+                            this.child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(theme::accent()),
+                            )
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_tab(*tab, cx))),
+            );
         }
 
         let mut device_area = h_flex()
-            .flex_1()
+            .flex_shrink_0()
             .min_w_0()
             .items_center()
             .gap_1()
@@ -1515,60 +1575,94 @@ impl GHubApp {
         if shared.snapshots.is_empty() {
             device_area = device_area.child(
                 div()
-                    .text_body()
+                    .text_caption()
                     .text_color(pal.text_muted)
                     .child("Aucun périphérique"),
             );
         } else {
             for (index, snap) in shared.snapshots.iter().enumerate() {
                 let selected = index == self.device_idx;
+                let dot_color: Hsla = if snap.simulated {
+                    rgb(theme::STATUS_CONNECTING).into()
+                } else {
+                    rgb(theme::STATUS_CONNECTED).into()
+                };
+                let hover = if selected {
+                    theme::accent_tint_hover()
+                } else {
+                    pal.control_hover
+                };
+                let active = if selected {
+                    theme::accent_tint_active()
+                } else {
+                    pal.control_active
+                };
                 device_area = device_area.child(
-                    chip(
-                        ("top-device", index),
-                        ellipsize(&device_title(snap), 26),
-                        selected,
-                        pal,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_device(index, cx))),
+                    div()
+                        .id(("top-device", index))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(pal.control_radius)
+                        .border_1()
+                        .border_color(if selected {
+                            theme::accent().opacity(0.65)
+                        } else {
+                            pal.border
+                        })
+                        .bg(if selected {
+                            theme::accent_tint()
+                        } else {
+                            pal.control
+                        })
+                        .text_size(px(12.5))
+                        .line_height(relative(1.2))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(pal.text_primary)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .active(move |style| style.bg(active))
+                        .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
+                        .child(device_short_name(snap))
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_device(index, cx))),
                 );
             }
         }
-        bar = bar.child(device_area).child(
-            control_button("top-refresh")
-                .outline()
-                .icon(icon("refresh-cw"))
-                .tooltip("Actualiser — relance la détection et relit tout l'état du périphérique")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.engine.send(Command::Refresh);
-                    cx.notify();
-                })),
-        );
 
-        bar = bar
+        h_flex()
+            .h(px(theme::HEADER_H))
+            .flex_shrink_0()
+            .w_full()
+            .px(px(14.))
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(pal.border)
+            .bg(pal.page)
+            .child(brand)
+            .child(div().w(px(2.)))
+            .child(nav)
+            .child(div().flex_1().min_w_0())
+            .child(device_area)
             .child(
-                badge(
-                    cx,
-                    format!("Profil actif : {}", ellipsize(&shared.active_profile, 18)),
-                    Tone::Accent,
-                ),
-            )
-            .child(
-                control_button("theme-toggle")
+                control_button("top-refresh")
                     .ghost()
-                    .icon(icon(if self.dark { "sun" } else { "moon" }))
-                    .tooltip(if self.dark {
-                        "Passer en thème clair"
-                    } else {
-                        "Passer en thème sombre"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dark = !this.dark;
-                        theme::set_mode(this.dark, window, cx);
+                    .icon(icon("refresh-cw"))
+                    .tooltip("Actualiser — relance la détection et relit tout l'état du périphérique")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.engine.send(Command::Refresh);
                         cx.notify();
                     })),
-            );
-        bar
+            )
     }
+
 
     fn notice_bar(&mut self, cx: &mut Context<Self>) -> Div {
         let pal = theme::palette(cx);
@@ -1578,8 +1672,8 @@ impl GHubApp {
         h_flex()
             .w_full()
             .flex_shrink_0()
-            .px(px(20.))
-            .py(px(8.))
+            .px(px(14.))
+            .py(px(6.))
             .gap_2()
             .items_center()
             .border_b_1()
@@ -1605,189 +1699,6 @@ impl GHubApp {
             )
     }
 
-    fn nav(&mut self, shared: &SharedState, cx: &mut Context<Self>) -> Stateful<Div> {
-        let pal = theme::palette(cx);
-        let mut nav = v_flex()
-            .id("nav-scroll")
-            .w(px(theme::NAV_W))
-            .h_full()
-            .flex_shrink_0()
-            .overflow_y_scroll()
-            .border_r_1()
-            .border_color(pal.border)
-            .bg(pal.panel)
-            .p(px(12.))
-            .gap(px(2.));
-
-        for (index, (tab, label, icon_name)) in TABS.iter().enumerate() {
-            let selected = self.tab == *tab;
-            let item = div()
-                .id(("nav-item", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .h(px(34.))
-                .px(px(10.))
-                .rounded(pal.control_radius)
-                .cursor_pointer()
-                .text_body()
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if selected {
-                    pal.text_primary
-                } else {
-                    pal.text_muted
-                })
-                .when(selected, |this| this.bg(theme::accent_tint()))
-                .hover(move |style| {
-                    if selected {
-                        style.bg(theme::accent_tint_hover())
-                    } else {
-                        style.bg(pal.control_hover)
-                    }
-                })
-                .active(move |style| {
-                    if selected {
-                        style.bg(theme::accent_tint_active())
-                    } else {
-                        style.bg(pal.control_active)
-                    }
-                })
-                .child(
-                    icon(icon_name)
-                        .size_4()
-                        .text_color(if selected {
-                            theme::accent()
-                        } else {
-                            pal.text_muted
-                        }),
-                )
-                .child(*label)
-                .when(
-                    *tab == Tab::Updates
-                        && matches!(self.update_status, UpdateStatus::Available(_)),
-                    |this| {
-                        this.child(
-                            div()
-                                .ml_auto()
-                                .w(px(8.))
-                                .h(px(8.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(theme::accent()),
-                        )
-                    },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.select_tab(*tab, cx)));
-            nav = nav.child(item);
-        }
-
-        nav = nav
-            .child(div().mt(px(8.)).child(widgets::divider(pal)))
-            .child(
-                div()
-                    .mt(px(4.))
-                    .px(px(4.))
-                    .text_caption()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.text_muted)
-                    .child("ÉTAT"),
-            )
-            .child(self.nav_line(
-                format!("Profil : {}", shared.active_profile),
-                Some(theme::accent()),
-                pal,
-            ))
-            .child(self.nav_line(
-                match &shared.foreground_exe {
-                    Some(exe) => format!("Fenêtre active : {exe}"),
-                    None => "Fenêtre active : —".to_string(),
-                },
-                shared.foreground_exe.as_ref().map(|_| pal.text_primary),
-                pal,
-            ))
-            .child(self.nav_line(
-                format!(
-                    "Bascule par application : {}",
-                    if self.config.auto_switch {
-                        "activée"
-                    } else {
-                        "désactivée"
-                    }
-                ),
-                None,
-                pal,
-            ))
-            .child(self.nav_line(
-                format!(
-                    "Remappings de boutons : {}",
-                    if self.config.routing_enabled {
-                        "activés"
-                    } else {
-                        "désactivés"
-                    }
-                ),
-                None,
-                pal,
-            ));
-
-        if let Some(err) = &shared.hooks_error {
-            nav = nav.child(self.nav_line(
-                format!("Hook souris : {err}"),
-                Some(cx.theme().warning),
-                pal,
-            ));
-        } else if shared.hooks_active {
-            nav = nav.child(self.nav_line(
-                "Hook souris : actif".to_string(),
-                Some(cx.theme().success),
-                pal,
-            ));
-        } else {
-            nav = nav.child(self.nav_line(
-                "Hook souris : démarrage…".to_string(),
-                Some(pal.text_muted),
-                pal,
-            ));
-        }
-
-        nav = nav
-            .child(div().mt(px(8.)).child(widgets::divider(pal)))
-            .child(
-                div()
-                    .mt(px(4.))
-                    .px(px(4.))
-                    .text_caption()
-                    .text_color(pal.text_muted)
-                    .child("Réglages écrits directement en HID++ 2.0. Les remappings de boutons, macros et la bascule par application nécessitent que DFWGHub reste lancé : fermer la fenêtre le laisse dans la zone de notification, le menu de l'icône permet de quitter."),
-            );
-        if self.demo {
-            nav = nav.child(
-                div()
-                    .mt(px(4.))
-                    .px(px(4.))
-                    .text_caption()
-                    .text_color(cx.theme().warning)
-                    .child("Mode démo : aucun matériel n'est piloté, les réponses viennent du simulateur interne."),
-            );
-        }
-        nav
-    }
-
-    fn nav_line(&self, text: String, color: Option<Hsla>, pal: Palette) -> Div {
-        div()
-            .w_full()
-            .min_w_0()
-            .px(px(4.))
-            .text_caption()
-            .text_color(color.unwrap_or(pal.text_muted))
-            .truncate()
-            .child(text)
-    }
 
     fn status_bar(&mut self, shared: &SharedState, cx: &mut Context<Self>) -> Div {
         let pal = theme::palette(cx);
@@ -1796,34 +1707,140 @@ impl GHubApp {
             EnginePhase::Ready if shared.snapshots.is_empty() => rgb(theme::STATUS_OFFLINE).into(),
             EnginePhase::Ready => rgb(theme::STATUS_CONNECTED).into(),
         };
+        let (state_label, state_tone) = if self.demo {
+            ("DÉMO", Tone::Warning)
+        } else if shared.phase == EnginePhase::Discovering {
+            ("RECHERCHE…", Tone::Info)
+        } else if shared.snapshots.is_empty() {
+            ("AUCUN PÉRIPHÉRIQUE", Tone::Danger)
+        } else {
+            ("HID++ 2.0", Tone::Success)
+        };
+        let (hook_fg, hook_label) = if let Some(err) = &shared.hooks_error {
+            (cx.theme().danger, format!("Hook : {err}"))
+        } else if shared.hooks_active {
+            (cx.theme().success, "Hook actif".to_string())
+        } else {
+            (pal.text_muted, "Hook : démarrage…".to_string())
+        };
+        let sep = || {
+            div()
+                .flex_shrink_0()
+                .size(px(3.))
+                .rounded_full()
+                .bg(pal.text_muted.opacity(0.45))
+        };
         h_flex()
             .h(px(theme::FOOTER_H))
             .flex_shrink_0()
             .w_full()
-            .px(px(20.))
-            .gap_3()
+            .px(px(14.))
+            .gap_2()
             .items_center()
             .border_t_1()
             .border_color(pal.border)
-            .bg(pal.panel)
-            .child(div().size(px(8.)).rounded_full().bg(dot_color))
+            .bg(pal.page)
+            .child(div().size(px(6.)).rounded_full().bg(dot_color))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_caption()
-                    .text_color(pal.text_primary)
+                    .text_color(pal.text_muted)
                     .truncate()
                     .child(shared.status.clone()),
             )
+            .child(badge(cx, state_label, state_tone))
+            .child(sep())
+            .child(
+                div()
+                    .id("status-profile")
+                    .flex_shrink_0()
+                    .text_caption()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::accent())
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(pal.text_primary))
+                    .child(format!(
+                        "Profil : {}",
+                        ellipsize(&shared.active_profile, 16)
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Profiles, cx))),
+            )
+            .child(sep())
+            .child(
+                div()
+                    .id("status-autoswitch")
+                    .flex_shrink_0()
+                    .text_caption()
+                    .text_color(if self.config.auto_switch {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(pal.text_primary))
+                    .child(format!(
+                        "Bascule app : {}",
+                        if self.config.auto_switch {
+                            "auto"
+                        } else {
+                            "off"
+                        }
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Profiles, cx))),
+            )
+            .child(sep())
+            .child(
+                div()
+                    .id("status-remap")
+                    .flex_shrink_0()
+                    .text_caption()
+                    .text_color(if self.config.routing_enabled {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(pal.text_primary))
+                    .child(format!(
+                        "Remap : {}",
+                        if self.config.routing_enabled {
+                            "actif"
+                        } else {
+                            "en pause"
+                        }
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Buttons, cx))),
+            )
+            .child(sep())
             .child(
                 div()
                     .flex_shrink_0()
+                    .max_w(px(230.))
+                    .text_caption()
+                    .text_color(hook_fg)
+                    .truncate()
+                    .child(hook_label),
+            )
+            .child(sep())
+            .child(
+                div()
+                    .id("status-log")
+                    .flex_shrink_0()
                     .text_caption()
                     .text_color(pal.text_muted)
-                    .child(format!("{} journal(x)", shared.logs.len())),
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(pal.text_primary))
+                    .child(if shared.logs.len() == 1 {
+                        "1 entrée".to_string()
+                    } else {
+                        format!("{} entrées", shared.logs.len())
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.select_tab(Tab::Log, cx))),
             )
     }
+
 
     /// Affiche la configuration, la progression ou les conseils quand aucun
     /// périphérique HID++ 2.0 n'est disponible.
@@ -1944,13 +1961,14 @@ impl Render for GHubApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.nav(&shared, cx))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .p(px(theme::SCREEN_PAD * 16.))
+                            .px(px(theme::SCREEN_PAD * 16.))
+                            .pt(px(10.))
+                            .pb(px(10.))
                             .child(content),
                     ),
             )
@@ -1970,6 +1988,16 @@ pub(super) fn device_title(snapshot: &DeviceSnapshot) -> String {
         snapshot.name.as_str()
     };
     format!("{name} — {}", snapshot.connection)
+}
+
+/// Nom court d'un périphérique pour la pilule d'en-tête.
+pub(super) fn device_short_name(snapshot: &DeviceSnapshot) -> String {
+    let name = if snapshot.name.trim().is_empty() {
+        snapshot.product_name.as_str()
+    } else {
+        snapshot.name.as_str()
+    };
+    ellipsize(name, 22)
 }
 
 /// Tronque un texte trop long pour un emplacement étroit.
