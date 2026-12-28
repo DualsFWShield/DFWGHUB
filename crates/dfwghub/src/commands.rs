@@ -27,6 +27,9 @@ pub struct Cli {
     /// Index du périphérique (voir « DFWGHub devices »)
     #[arg(long, global = true, default_value_t = 0)]
     pub device: usize,
+    /// Interne : attend la fin de ce processus avant de démarrer (relance UAC)
+    #[arg(long, hide = true)]
+    pub wait_pid: Option<u32>,
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -140,7 +143,7 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: MacroCmd,
     },
-    /// Démarre la surveillance (hooks souris + bascule par application) sans GUI
+    /// Démarre la surveillance (remap des boutons + bascule par application) sans GUI
     Run,
 }
 
@@ -214,17 +217,27 @@ pub fn main_entry() -> i32 {
     let has_parent_console = attach_parent_console();
     let cli = Cli::parse();
     match cli.command {
-        None | Some(Commands::Gui) => match crate::gui::run(cli.demo) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("DFWGHub : {err}");
-                // Lancé depuis l'Explorateur (sans console), l'erreur serait invisible.
-                if !has_parent_console {
-                    show_error_box(&format!("DFWGHub n'a pas pu démarrer :\n\n{err}"));
+        None | Some(Commands::Gui) => {
+            // Relance en administrateur : l'ancienne instance doit d'abord
+            // rendre la souris (fin de son moteur) avant de démarrer, pour ne
+            // jamais avoir deux pilotes en même temps sur le périphérique.
+            if let Some(pid) = cli.wait_pid {
+                if pid != 0 && pid != std::process::id() {
+                    let _ = platform::wait_for_process_exit(pid, Duration::from_secs(20));
                 }
-                1
             }
-        },
+            match crate::gui::run(cli.demo) {
+                Ok(()) => 0,
+                Err(err) => {
+                    eprintln!("DFWGHub : {err}");
+                    // Lancé depuis l'Explorateur (sans console), l'erreur serait invisible.
+                    if !has_parent_console {
+                        show_error_box(&format!("DFWGHub n'a pas pu démarrer :\n\n{err}"));
+                    }
+                    1
+                }
+            }
+        }
         Some(command) => {
             if let Err(err) = dispatch(cli.demo, cli.device, command) {
                 eprintln!("erreur : {err}");

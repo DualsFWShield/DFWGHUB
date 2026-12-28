@@ -67,6 +67,10 @@ pub struct SharedState {
     pub remap_device: Option<usize>,
     /// Dernière erreur d'activation du remap universel (effacée au succès).
     pub remap_error: Option<String>,
+    /// Application au premier plan trop élevée pour recevoir les clics
+    /// réinjectés (exécutée en administrateur) : le remap universel est
+    /// suspendu tant qu'elle garde le focus.
+    pub remap_suspended: Option<String>,
     /// Sonde de test (mappage + mode relus sur le périphérique simulé).
     #[cfg(test)]
     pub test_probe: Option<TestProbe>,
@@ -78,6 +82,10 @@ pub struct SharedState {
 pub struct TestProbe {
     pub mapping: Vec<u8>,
     pub mode: Option<u8>,
+    /// Emplacements dont une action est actuellement maintenue par le moteur.
+    pub held_slots: Vec<u8>,
+    /// Masque des emplacements suivis par le moteur (plan courant).
+    pub filter_mask: u16,
 }
 
 impl SharedState {
@@ -95,6 +103,7 @@ impl SharedState {
             remap_active: false,
             remap_device: None,
             remap_error: None,
+            remap_suspended: None,
             #[cfg(test)]
             test_probe: None,
         }
@@ -107,8 +116,9 @@ pub struct RoutingState {
     pub enabled: bool,
     pub bindings: BTreeMap<u16, Binding>,
     pub macros: Vec<MacroDef>,
-    /// Vrai quand le remap universel est actif : les canaux souris X1/X2/clic
-    /// molette transportent alors les emplacements G8/G7/G9 (voir `slots`).
+    /// Vrai quand le remap universel est actif : le hook souris laisse alors
+    /// passer tous les clics (les boutons non remappés gardent leur canal HID
+    /// direct, les autres sont muets et lus par l'espion 0x8110).
     pub host_remap: bool,
 }
 
@@ -126,10 +136,10 @@ pub enum Command {
     Shutdown,
     UpdateConfig(Box<Config>),
     ForegroundExe(String),
+    /// Vrai quand l'application au premier plan refuse les clics réinjectés
+    /// (processus plus élevé que DFWGHub) : le remap universel est suspendu.
+    InjectionBlocked(bool),
     HostAction(HostAction),
-    /// Appui ou relâchement d'un emplacement de bouton (1 à 11), émis par le
-    /// hook souris (canaux X1/X2/clic molette) quand le remap universel est actif.
-    ButtonEvent { slot: u8, down: bool },
     SetDpi { device: usize, dpi: u16 },
     SetReportRate { device: usize, hz: u32 },
     SetSmartShift { device: usize, mode: u8, threshold: u8 },
@@ -217,6 +227,7 @@ pub fn spawn(demo: bool, mut config: Config) -> EngineHandle {
                 shared: worker_shared,
                 routing: worker_routing,
                 remap: None,
+                fg_blocks_injection: false,
                 done: worker_done,
             };
             worker.run(rx);
@@ -244,6 +255,9 @@ struct Worker {
     routing: Arc<RwLock<RoutingState>>,
     /// Session de remap universel en cours (mode hôte + espion 0x8110).
     remap: Option<RemapSession>,
+    /// Application au premier plan plus élevée que DFWGHub : le remap
+    /// universel reste suspendu (les boutons suivent leur action native).
+    fg_blocks_injection: bool,
     /// Signalé quand la boucle s'achève et que le matériel a été rendu.
     done: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -272,7 +286,12 @@ struct RemapSession {
     device: usize,
     spy_index: u8,
     restore: RestoreMode,
-    /// Dernier masque d'emplacements vu dans les notifications de l'espion.
+    /// Mappage 0x8110 écrit pour le plan courant (canal HID direct ou muet).
+    mapping: [u8; 11],
+    /// Emplacements dont les appuis sont traités par le moteur (masque espion).
+    filter_mask: u16,
+    /// Dernier masque d'emplacements vu dans les notifications de l'espion
+    /// (déjà filtré par `filter_mask`).
     prev_mask: u16,
     /// Actions actuellement maintenues, par emplacement.
     held: BTreeMap<u8, HeldAction>,
@@ -326,8 +345,8 @@ impl Worker {
             }
             if self.remap.is_some() {
                 // Remap universel actif : on traite les commandes sans bloquer
-                // puis on sonde l'espion de boutons (G9/G8/G7 arrivent par le
-                // hook souris sous forme de Command::ButtonEvent dans la file).
+                // puis on sonde l'espion de boutons (les appuis des boutons
+                // remappés arrivent par les notifications 0x8110).
                 while let Ok(command) = rx.try_recv() {
                     if matches!(command, Command::Shutdown) {
                         break 'commands;
@@ -370,13 +389,28 @@ impl Worker {
     /// mappage de boutons (sonde des tests uniquement).
     #[cfg(test)]
     fn capture_test_probe(&mut self) {
+        let held_slots: Vec<u8> = self
+            .remap
+            .as_ref()
+            .map(|session| session.held.keys().copied().collect())
+            .unwrap_or_default();
+        let filter_mask = self
+            .remap
+            .as_ref()
+            .map(|session| session.filter_mask)
+            .unwrap_or(0);
         let probe = self.devices.iter_mut().find_map(|dev| {
             let mapping = dev.ops.spy_mapping().ok()?;
             if mapping.is_empty() {
                 return None;
             }
             let mode = dev.ops.onboard_mode_code().ok().flatten();
-            Some(TestProbe { mapping, mode })
+            Some(TestProbe {
+                mapping,
+                mode,
+                held_slots: held_slots.clone(),
+                filter_mask,
+            })
         });
         self.shared.lock().unwrap().test_probe = probe;
     }
@@ -449,12 +483,8 @@ impl Worker {
             Command::Refresh => self.rescan(),
             Command::UpdateConfig(config) => self.update_config(*config),
             Command::ForegroundExe(exe) => self.handle_foreground(exe),
+            Command::InjectionBlocked(blocked) => self.set_injection_blocked(blocked),
             Command::HostAction(action) => self.host_action(action),
-            Command::ButtonEvent { slot, down } => {
-                if self.remap.is_some() {
-                    self.on_button_event(slot, down);
-                }
-            }
             #[cfg(test)]
             Command::TestSpyMask(mask) => {
                 if self.remap.is_some() {
@@ -522,6 +552,42 @@ impl Worker {
         }
     }
 
+    /// Windows (UIPI) refuse les clics réinjectés vers une application plus
+    /// élevée que DFWGHub (lancée en administrateur, par exemple). Tant qu'une
+    /// telle application a le focus, le remap universel est suspendu pour que
+    /// les boutons restent natifs, puis réactivé dès qu'on la quitte.
+    fn set_injection_blocked(&mut self, blocked: bool) {
+        if self.fg_blocks_injection == blocked {
+            return;
+        }
+        self.fg_blocks_injection = blocked;
+        if blocked {
+            let name = self
+                .shared
+                .lock()
+                .unwrap()
+                .foreground_exe
+                .clone()
+                .unwrap_or_else(|| "application élevée".to_string());
+            self.shared.lock().unwrap().remap_suspended = Some(name.clone());
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Application élevée au premier plan ({name}) : Windows y refuse les clics réinjectés ; remap universel suspendu, boutons rendus au firmware."
+                ),
+            );
+        } else {
+            self.shared.lock().unwrap().remap_suspended = None;
+            if self.config.routing_enabled {
+                self.log(
+                    LogLevel::Info,
+                    "Retour à une application standard : réactivation du remap universel.".to_string(),
+                );
+            }
+        }
+        self.sync_remap();
+    }
+
     /// Rend un profil actif : liaisons de boutons + réglages matériels (périphérique 0).
     fn switch_profile(&mut self, name: &str, apply_hardware: bool) {
         if self.config.profile(name).is_none() {
@@ -536,6 +602,9 @@ impl Worker {
             shared.active_profile = name.to_string();
         }
         self.sync_routing();
+        // Le plan matériel suit les liaisons du nouveau profil (canaux directs
+        // pour les boutons en « défaut natif », muet + espion pour les autres).
+        self.sync_plan();
         if changed {
             self.log(LogLevel::Ok, format!("Profil actif : « {name} »"));
         }
@@ -654,7 +723,7 @@ impl Worker {
     /// « Activer les remappings ». Il s'applique au premier périphérique doté
     /// de l'espion de boutons 0x8110 (la G502 X PLUS réelle ou le simulateur).
     fn sync_remap(&mut self) {
-        let candidate = if self.config.routing_enabled {
+        let candidate = if self.config.routing_enabled && !self.fg_blocks_injection {
             self.devices
                 .iter_mut()
                 .enumerate()
@@ -669,7 +738,12 @@ impl Worker {
             (None, None) => {}
             (None, Some((device, spy_index))) => self.activate_remap(device, spy_index),
             (Some(session), Some((device, spy_index)))
-                if session.device == device && session.spy_index == spy_index => {}
+                if session.device == device && session.spy_index == spy_index =>
+            {
+                // Même périphérique : on met simplement le plan à jour si les
+                // liaisons du profil actif ont changé.
+                self.sync_plan();
+            }
             (Some(_), _) => {
                 self.deactivate_remap("conditions du remap modifiées");
                 if let Some((device, spy_index)) = candidate {
@@ -680,7 +754,16 @@ impl Worker {
         self.publish_remap();
     }
 
+    /// Plan matériel courant : mappage 0x8110 et masque des emplacements
+    /// suivis par le moteur, d'après les liaisons du profil actif. Un bouton
+    /// en « défaut natif » qui a un canal HID standard reste direct ; tout le
+    /// reste (remappé ou sans canal standard) est muet et lu par l'espion.
+    fn current_plan(&self) -> ([u8; 11], u16) {
+        slots::plan(|slot| matches!(self.slot_binding(slot), Binding::Passthrough))
+    }
+
     fn activate_remap(&mut self, device: usize, spy_index: u8) {
+        let (mapping, filter_mask) = self.current_plan();
         let Some(dev) = self.devices.get_mut(device) else {
             return;
         };
@@ -693,7 +776,7 @@ impl Worker {
         // 1. Mappage personnalisé d'abord (il ne devient effectif qu'en mode hôte).
         let setup = (|| -> Result<(), String> {
             dev.ops
-                .spy_set_mapping(&slots::REMAP_MAPPING)
+                .spy_set_mapping(&mapping)
                 .map_err(|err| format!("écriture du mappage 0x8110 : {err}"))?;
             dev.ops
                 .set_host_mode()
@@ -710,7 +793,7 @@ impl Worker {
                 .ops
                 .spy_mapping()
                 .map_err(|err| format!("relecture du mappage 0x8110 : {err}"))?;
-            if readback.len() >= 11 && readback[..11] != slots::REMAP_MAPPING[..] {
+            if readback.len() >= 11 && readback[..11] != mapping[..] {
                 return Err(format!(
                     "mappage relu inattendu : {:02X?}",
                     &readback[..11]
@@ -750,14 +833,75 @@ impl Worker {
             device,
             spy_index,
             restore,
+            mapping,
+            filter_mask,
             prev_mask: 0,
             held: BTreeMap::new(),
             shift_saved_dpi: None,
         });
         self.log(
             LogLevel::Ok,
-            "Remap universel actif : les 11 boutons sont pilotés par DFWGHub (mode hôte + espion 0x8110).".to_string(),
+            "Remap universel actif (mode hôte + mappage 0x8110) : boutons remappés suivis par l'espion, autres boutons en entrée HID directe.".to_string(),
         );
+    }
+
+    /// Met à jour le mappage 0x8110 et le masque de l'espion quand les
+    /// liaisons du profil actif changent pendant que le remap est actif.
+    fn sync_plan(&mut self) {
+        let (mapping, filter_mask) = self.current_plan();
+        let Some(session) = self.remap.as_ref() else {
+            return;
+        };
+        if session.mapping == mapping && session.filter_mask == filter_mask {
+            return;
+        }
+        let device = session.device;
+        // Les actions maintenues appartiennent à l'ancien plan : on les relâche
+        // avant de changer le mappage pour ne jamais laisser une touche coincée.
+        self.release_all_held();
+        let updated = (|| -> Result<(), String> {
+            let Some(dev) = self.devices.get_mut(device) else {
+                return Err("périphérique disparu".to_string());
+            };
+            dev.ops
+                .spy_set_mapping(&mapping)
+                .map_err(|err| format!("écriture du mappage 0x8110 : {err}"))?;
+            let readback = dev
+                .ops
+                .spy_mapping()
+                .map_err(|err| format!("relecture du mappage 0x8110 : {err}"))?;
+            if readback.len() >= 11 && readback[..11] != mapping[..] {
+                return Err(format!(
+                    "mappage relu inattendu : {:02X?}",
+                    &readback[..11]
+                ));
+            }
+            Ok(())
+        })();
+        match updated {
+            Ok(()) => {
+                if let Some(session) = self.remap.as_mut() {
+                    session.mapping = mapping;
+                    session.filter_mask = filter_mask;
+                    // Les emplacements devenus directs sont oubliés : un futur
+                    // relâchement de l'espion ne doit pas les traiter.
+                    session.prev_mask &= filter_mask;
+                }
+                self.log(
+                    LogLevel::Info,
+                    "Liaisons modifiées : mappage des boutons mis à jour (entrée HID directe / espion 0x8110).".to_string(),
+                );
+            }
+            Err(message) => {
+                // Mappage non confirmé : on rend la souris au firmware plutôt
+                // que de laisser un état incohérent.
+                self.log(
+                    LogLevel::Warn,
+                    format!("Mise à jour du plan de boutons impossible : {message}. Boutons rendus au firmware."),
+                );
+                self.deactivate_remap("échec de mise à jour du mappage");
+            }
+        }
     }
 
     fn deactivate_remap(&mut self, reason: &str) {
@@ -811,36 +955,29 @@ impl Worker {
         }
     }
 
-    /// Applique une notification de l'espion (masque d'emplacements appuyés).
+    /// Applique une notification de l'espion (masque d'emplacements tenus).
     fn on_spy_mask(&mut self, mask: u16) {
         let Some(session) = self.remap.as_mut() else {
             return;
         };
+        // L'espion est une simple écoute : il signale tous les boutons
+        // physiques. Seuls les emplacements du plan (remappés ou sans canal
+        // HID direct) sont traités ici ; les boutons directs arrivent à
+        // Windows par le canal HID du firmware, sans hook ni réinjection.
+        let filtered = mask & session.filter_mask;
         let previous = session.prev_mask;
-        if mask == previous {
+        if filtered == previous {
             return;
         }
-        session.prev_mask = mask;
+        session.prev_mask = filtered;
         let before = logi_hid::spy_slots_of_mask(previous);
-        let now = logi_hid::spy_slots_of_mask(mask);
+        let now = logi_hid::spy_slots_of_mask(filtered);
         // Relâchements d'abord (y compris tous les emplacements si mask == 0).
         for slot in before.iter().filter(|slot| !now.contains(slot)) {
             self.release_slot(*slot);
         }
         for slot in now.iter().filter(|slot| !before.contains(slot)) {
             self.press_slot(*slot);
-        }
-    }
-
-    /// Événement d'emplacement venant du hook souris (G9, G8, G7).
-    fn on_button_event(&mut self, slot: u8, down: bool) {
-        if !(1..=11).contains(&slot) {
-            return;
-        }
-        if down {
-            self.press_slot(slot);
-        } else {
-            self.release_slot(slot);
         }
     }
 
@@ -863,11 +1000,20 @@ impl Worker {
 
     /// Appui sur un emplacement : applique la liaison du profil actif.
     fn press_slot(&mut self, slot: u8) {
-        let already_held = self
-            .remap
-            .as_ref()
-            .is_some_and(|session| session.held.contains_key(&slot));
-        if already_held {
+        // Un emplacement hors du plan courant (canal HID direct) n'est jamais
+        // traité par le moteur, même si une notification de l'espion arrive
+        // pendant la transition d'un plan à l'autre.
+        let Some(planned) = self.remap.as_ref().and_then(|session| {
+            let bit = logi_hid::spy_slot_bit(slot)?;
+            if session.filter_mask & bit == 0 {
+                None
+            } else {
+                Some(session.held.contains_key(&slot))
+            }
+        }) else {
+            return;
+        };
+        if planned {
             return;
         }
         let binding = self.slot_binding(slot);
@@ -948,7 +1094,9 @@ impl Worker {
                 shift,
                 win,
             } => platform::send_chord(vk, ctrl, alt, shift, win, false),
-            HeldAction::Mouse(button) => platform::send_mouse_button(button, false),
+            HeldAction::Mouse(button) => {
+                platform::send_mouse_button(button, false);
+            }
             HeldAction::DpiShift => self.release_dpi_shift(),
         }
     }
@@ -964,6 +1112,14 @@ impl Worker {
         }
     }
 
+    /// Journalise un refus de réinjection par Windows (SendInput).
+    fn warn_injection_refused(&mut self) {
+        self.log(
+            LogLevel::Warn,
+            "Clic réinjecté refusé par Windows : l'application au premier plan est probablement exécutée en administrateur.".to_string(),
+        );
+    }
+
     /// Réaction « défaut natif » d'un emplacement : DFWGHub réémet lui-même
     /// le clic / l'action d'origine, puisque le mappage 0x8110 l'a détourné.
     fn passthrough_slot(&mut self, slot: u8, down: bool) {
@@ -977,14 +1133,14 @@ impl Worker {
             6 => Some(mouse(MouseButton::X2)),
             // Inclinaisons : un cran de molette horizontale par appui.
             7 => {
-                if down {
-                    platform::send_horizontal_wheel(-120);
+                if down && !platform::send_horizontal_wheel(-120) {
+                    self.warn_injection_refused();
                 }
                 None
             }
             8 => {
-                if down {
-                    platform::send_horizontal_wheel(120);
+                if down && !platform::send_horizontal_wheel(120) {
+                    self.warn_injection_refused();
                 }
                 None
             }
@@ -1017,7 +1173,9 @@ impl Worker {
                         session.held.insert(slot, HeldAction::Mouse(button));
                     }
                 }
-                platform::send_mouse_button(button, down);
+                if !platform::send_mouse_button(button, down) && down {
+                    self.warn_injection_refused();
+                }
             }
             Some(HeldAction::DpiShift) => {
                 if down {
@@ -1416,6 +1574,19 @@ mod tests {
         assert_eq!(probe.mode, Some(0x02), "mode hôte (mappage usine)");
     }
 
+    /// Plan matériel attendu pour la configuration de `remap_config` :
+    /// G1, G4, G9, G8, G7 remappés → muets ; G2/G3/G5-Pavé-G restent directs
+    /// (canaux 2, 3, 5) ; pavé G (5), inclinaisons (7, 8) et G9/G8/G7 (9-11)
+    /// sont muets et suivis par l'espion.
+    const REMAP_MAIN_MAPPING: [u8; 11] = [0, 2, 3, 0, 0, 5, 0, 0, 0, 0, 0];
+    /// Masque espion correspondant : emplacements 1, 4, 5, 7, 8, 9, 10, 11.
+    const REMAP_MAIN_FILTER: u16 = 0x07D9;
+    /// Plan d'un profil dont tous les boutons sont en « défaut natif » : clics
+    /// et palettes (1-4, 6) en canal HID direct ; le reste (pavé G, inclinaisons,
+    /// G9/G8/G7) muet et suivi par l'espion.
+    const DEFAULT_PLAN_MAPPING: [u8; 11] = [1, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0];
+    const DEFAULT_PLAN_FILTER: u16 = 0x07D0;
+
     /// Configuration de test du remap : G1 et G4 neutralisés (aucun clic réel
     /// émis pendant les tests), G5 en Passthrough (DPI Shift), G9 → palier DPI
     /// suivant, G8 → touche F13, G7 → profil suivant « Autre » (1200 DPI).
@@ -1458,17 +1629,18 @@ mod tests {
         assert_eq!(shared.remap_error, None);
         assert!(handle.routing.read().unwrap().host_remap);
         let probe_now = probe(&handle);
-        assert_eq!(&probe_now.mapping[..11], &slots::REMAP_MAPPING[..]);
+        assert_eq!(&probe_now.mapping[..11], &REMAP_MAIN_MAPPING[..]);
         assert_eq!(probe_now.mode, Some(0x02));
         assert_eq!(dpi_of(&shared, 0), Some(1600));
+        assert_eq!(probe_now.filter_mask, REMAP_MAIN_FILTER);
 
-        // G5 (emplacement 5, bit 12) en Passthrough : DPI Shift maintenu tant
-        // qu'appuyé (palier le plus bas configuré, ici 800 DPI).
-        handle.send(Command::TestSpyMask(0x1000));
+        // Pavé G (emplacement 5, bit 0x0010) en « défaut natif » : DPI Shift
+        // maintenu tant qu'appuyé (palier le plus bas configuré, ici 800 DPI).
+        handle.send(Command::TestSpyMask(0x0010));
         assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(800)));
         // G1 neutralisé en plus (appui simultané) : le DPI reste au palier bas.
-        handle.send(Command::TestSpyMask(0x1100));
-        handle.send(Command::TestSpyMask(0x1000));
+        handle.send(Command::TestSpyMask(0x0011));
+        handle.send(Command::TestSpyMask(0x0010));
         assert_eq!(dpi_of(&handle.snapshot_shared(), 0), Some(800));
 
         // Mise en pause des remappings pendant que le bouton est tenu :
@@ -1486,28 +1658,42 @@ mod tests {
         handle.send(Command::UpdateConfig(Box::new(remap_config(true))));
         assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
         let probe_again = probe(&handle);
-        assert_eq!(&probe_again.mapping[..11], &slots::REMAP_MAPPING[..]);
+        assert_eq!(&probe_again.mapping[..11], &REMAP_MAIN_MAPPING[..]);
         assert_eq!(probe_again.mode, Some(0x02));
 
-        // G9 (emplacement 9, arrivé par le hook souris) : palier DPI suivant.
-        handle.send(Command::ButtonEvent { slot: 9, down: true });
+        // G9 (emplacement 9, notification espion 0x0100) : palier DPI suivant.
+        handle.send(Command::TestSpyMask(0x0100));
         assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(800)));
-        handle.send(Command::ButtonEvent { slot: 9, down: false });
+        handle.send(Command::TestSpyMask(0));
 
         // G8 maintenu puis relâché : touche F13 émise puis relâchée, sans erreur.
-        handle.send(Command::ButtonEvent { slot: 10, down: true });
-        handle.send(Command::ButtonEvent { slot: 10, down: false });
+        handle.send(Command::TestSpyMask(0x0200));
+        let held = probe(&handle);
+        assert!(held.held_slots.contains(&10), "G8 maintenu pendant l'appui : {:?}", held.held_slots);
+        handle.send(Command::TestSpyMask(0));
+        let released = probe(&handle);
+        assert!(!released.held_slots.contains(&10));
 
         // G7 : profil suivant appliqué au matériel, le remap reste actif.
-        handle.send(Command::ButtonEvent { slot: 11, down: true });
-        handle.send(Command::ButtonEvent { slot: 11, down: false });
+        handle.send(Command::TestSpyMask(0x0400));
+        handle.send(Command::TestSpyMask(0));
         assert!(wait_until(&handle, Duration::from_secs(5), |s| s.active_profile == "Autre"));
         assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(1200)));
         assert!(handle.snapshot_shared().remap_active);
 
-        // Un événement pour un emplacement invalide est ignoré.
-        handle.send(Command::ButtonEvent { slot: 0, down: true });
-        handle.send(Command::ButtonEvent { slot: 12, down: true });
+        // Le profil « Autre » n'a aucune liaison : le mappage est passé
+        // dynamiquement au plan « tout en défaut natif » (clics directs).
+        let other = probe(&handle);
+        assert_eq!(&other.mapping[..11], &DEFAULT_PLAN_MAPPING[..]);
+        assert_eq!(other.mode, Some(0x02));
+        assert_eq!(other.filter_mask, DEFAULT_PLAN_FILTER);
+
+        // Un appui sur un emplacement direct (clic droit, emplacement 2) est
+        // ignoré par le moteur : il est arrivé à Windows par le canal HID.
+        handle.send(Command::TestSpyMask(0x0002));
+        let direct = probe(&handle);
+        assert!(direct.held_slots.is_empty(), "emplacement direct non traité : {:?}", direct.held_slots);
+        handle.send(Command::TestSpyMask(0));
         assert!(handle.snapshot_shared().remap_active);
     }
 
@@ -1519,7 +1705,7 @@ mod tests {
             "le remap universel doit s'activer avant l'arrêt"
         );
         let during = probe(&handle);
-        assert_eq!(&during.mapping[..11], &slots::REMAP_MAPPING[..]);
+        assert_eq!(&during.mapping[..11], &REMAP_MAIN_MAPPING[..]);
         assert_eq!(during.mode, Some(0x02));
 
         // Comme l'interface ou la CLI à la sortie : on attend la fin du moteur
@@ -1532,5 +1718,119 @@ mod tests {
         assert!(!shared.remap_active);
         assert_eq!(shared.remap_device, None);
         assert!(!handle.routing.read().unwrap().host_remap);
+    }
+    #[test]
+    fn elevated_foreground_app_suspends_universal_remap() {
+        let handle = ready_engine(true, remap_config(true));
+        assert!(
+            wait_until(&handle, Duration::from_secs(5), |s| s.remap_active && s.remap_device == Some(0)),
+            "le remap universel doit s'activer sur le périphérique simulé"
+        );
+
+        // DFWOptimizer (lancée en administrateur) prend le focus : Windows y
+        // refuse les clics réinjectés, le remap est suspendu et la souris est
+        // rendue au firmware (mappage usine, mode d'origine).
+        handle.send(Command::ForegroundExe("dfwoptimizer.exe".to_string()));
+        handle.send(Command::InjectionBlocked(true));
+        assert!(
+            wait_until(&handle, Duration::from_secs(5), |s| !s.remap_active && s.remap_device.is_none()),
+            "le remap universel doit être suspendu face à une application élevée"
+        );
+        assert!(!handle.routing.read().unwrap().host_remap, "le hook ne doit plus avaler les clics");
+        assert_factory_state(&handle);
+        let shared = handle.snapshot_shared();
+        assert_eq!(shared.remap_suspended.as_deref(), Some("dfwoptimizer.exe"));
+        assert_eq!(shared.remap_error, None);
+
+        // Appuis pendant la suspension : sans effet (le matériel est natif).
+        handle.send(Command::TestSpyMask(0x0010));
+        handle.send(Command::TestSpyMask(0x0000));
+
+        // Retour à une application standard : le remap reprend.
+        handle.send(Command::ForegroundExe("explorer.exe".to_string()));
+        handle.send(Command::InjectionBlocked(false));
+        assert!(
+            wait_until(&handle, Duration::from_secs(5), |s| s.remap_active && s.remap_device == Some(0)),
+            "le remap universel doit reprendre après l'application élevée"
+        );
+        let shared = handle.snapshot_shared();
+        assert_eq!(shared.remap_suspended, None);
+        let probe_now = probe(&handle);
+        assert_eq!(&probe_now.mapping[..11], &REMAP_MAIN_MAPPING[..]);
+        assert_eq!(probe_now.filter_mask, REMAP_MAIN_FILTER);
+        assert!(handle.routing.read().unwrap().host_remap);
+
+        // Remappings réactivés alors qu'une application élevée a déjà le focus :
+        // le remap ne doit pas s'activer tant qu'elle le garde.
+        handle.send(Command::InjectionBlocked(true));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| !s.remap_active));
+        handle.send(Command::UpdateConfig(Box::new(remap_config(false))));
+        handle.send(Command::UpdateConfig(Box::new(remap_config(true))));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!handle.snapshot_shared().remap_active, "remap suspendu malgré l'interrupteur actif");
+        assert!(!handle.routing.read().unwrap().host_remap);
+        assert_factory_state(&handle);
+
+        // L'application élevée quittée : le remap s'active enfin.
+        handle.send(Command::InjectionBlocked(false));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
+    }
+
+    /// Profil par défaut + pavé G (pouce) → Ctrl : le pouce passe par l'espion
+    /// (muet côté firmware) pendant que clics et palettes restent en entrée HID
+    /// directe (aucun hook, aucune réinjection). Les changements de liaison sont
+    /// appliqués à chaud au mappage 0x8110.
+    #[test]
+    fn default_profile_thumb_to_ctrl_keeps_clicks_direct_and_updates_live() {
+        let mut config = remap_config(true);
+        let main = config.profiles.iter_mut().find(|p| p.name == DEFAULT_PROFILE).unwrap();
+        main.buttons.clear();
+        main.buttons.insert(
+            0x00C3,
+            Binding::Key { key: "CTRL".into(), ctrl: false, alt: false, shift: false, win: false },
+        );
+        let handle = ready_engine(true, config.clone());
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
+        let plan = probe(&handle);
+        assert_eq!(&plan.mapping[..11], &DEFAULT_PLAN_MAPPING[..]);
+        assert_eq!(plan.filter_mask, DEFAULT_PLAN_FILTER);
+        assert_eq!(plan.mode, Some(0x02));
+
+        // Pouce maintenu (pavé G, slot 5, 0x0010) : Ctrl est maintenu par le moteur.
+        handle.send(Command::TestSpyMask(0x0010));
+        let held = probe(&handle);
+        assert_eq!(held.held_slots, vec![5]);
+        // Clic droit (slot 2, direct) signalé par l'espion en parallèle : ignoré.
+        handle.send(Command::TestSpyMask(0x0012));
+        let both = probe(&handle);
+        assert_eq!(both.held_slots, vec![5], "le clic droit direct ne doit pas être traité");
+        handle.send(Command::TestSpyMask(0x0002));
+        handle.send(Command::TestSpyMask(0));
+        let released = probe(&handle);
+        assert!(released.held_slots.is_empty());
+
+        // Ajout d'une liaison sur le clic gauche : le mappage passe à chaud en
+        // muet + espion pour l'emplacement 1, les autres restent directs.
+        let mut changed = config.clone();
+        let main = changed.profiles.iter_mut().find(|p| p.name == DEFAULT_PROFILE).unwrap();
+        main.buttons.insert(
+            0x0050,
+            Binding::Key { key: "F13".into(), ctrl: false, alt: false, shift: false, win: false },
+        );
+        handle.send(Command::UpdateConfig(Box::new(changed)));
+        let updated = probe(&handle);
+        assert_eq!(&updated.mapping[..11], &[0, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0]);
+        assert_eq!(updated.filter_mask, DEFAULT_PLAN_FILTER | 0x0001);
+        assert_eq!(updated.mode, Some(0x02));
+        handle.send(Command::TestSpyMask(0x0001));
+        assert_eq!(probe(&handle).held_slots, vec![1]);
+        handle.send(Command::TestSpyMask(0));
+
+        // Retour au profil d'origine : le mappage revient au plan tout direct.
+        handle.send(Command::UpdateConfig(Box::new(config)));
+        let back = probe(&handle);
+        assert_eq!(&back.mapping[..11], &DEFAULT_PLAN_MAPPING[..]);
+        assert_eq!(back.filter_mask, DEFAULT_PLAN_FILTER);
+        assert_eq!(back.mode, Some(0x02));
     }
 }

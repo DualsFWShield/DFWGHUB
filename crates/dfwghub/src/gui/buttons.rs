@@ -7,9 +7,11 @@
 //! cartes d'action autour, le panneau de droite permettant de changer
 //! l'action du bouton sélectionné.
 //!
-//! Le remap universel (mode hôte + mappage 0x8110 + espion de boutons, avec
-//! le hook souris pour le clic molette / X1 / X2) rend les 11 boutons
-//! modifiables. Sur un périphérique sans espion, seuls les canaux historiques
+//! Le remap universel (mode hôte + mappage 0x8110 + espion de boutons) rend
+//! les 11 boutons modifiables : les boutons remappés sont muets côté firmware
+//! et lus par l'espion ; ceux laissés en « défaut natif » avec un bouton HID
+//! standard (clics, palettes) gardent leur canal direct, sans hook ni
+//! réinjection. Sur un périphérique sans espion, seuls les canaux historiques
 //! du hook (0x0052, 0x0053, 0x0056) restent modifiables ; les autres
 //! affichent alors leur action native (firmware uniquement).
 
@@ -30,7 +32,7 @@ use super::widgets::{
     toggle,
 };
 use super::{BINDING_KINDS, GHubApp, STEP_KINDS, binding_kind, step_kind};
-use crate::engine::SharedState;
+use crate::engine::{LogLevel, SharedState};
 use crate::model::{self, Binding, DEFAULT_PROFILE, MacroStep, Profile};
 use crate::platform;
 
@@ -515,8 +517,8 @@ impl GHubApp {
             .into_any_element()
     }
 
-    /// Bandeau « Remappings (hook souris Windows) » : interrupteur, état du
-    /// hook et sélecteur du profil dont on édite les boutons.
+    /// Bandeau « Remappings » : interrupteur, état de la surveillance souris,
+    /// relance en administrateur et sélecteur du profil édité.
     fn buttons_common_panel(
         &mut self,
         shared: &SharedState,
@@ -526,7 +528,7 @@ impl GHubApp {
     ) -> Div {
         let routing_toggle = toggle("routing-enabled", self.config.routing_enabled)
             .accessibility_label("Activer les remappings de boutons définis dans le profil actif")
-            .tooltip("Active le remap universel (mode hôte + espion 0x8110 + hook souris) : les 11 boutons de la souris sont pilotés par DFWGHub. Nécessite que DFWGHub reste lancé ; fermer la fenêtre le laisse dans la zone de notification.")
+            .tooltip("Active le remap universel (mode hôte + mappage 0x8110 + espion) : les boutons remappés sont pilotés par DFWGHub, ceux laissés en défaut natif gardent leur entrée HID directe (sans hook ni réinjection). Nécessite que DFWGHub reste lancé ; fermer la fenêtre le laisse dans la zone de notification.")
             .on_click(Self::on_switch(cx, |this, checked, _window, cx| {
                 this.set_routing_enabled(checked, cx)
             }));
@@ -580,29 +582,46 @@ impl GHubApp {
                 ));
         }
 
+        let mut status_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(routing_toggle)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_body()
+                    .text_color(pal.text_primary)
+                    .child("Activer les remappings de boutons définis dans le profil actif"),
+            )
+            .child(hook_status);
+        if !platform::is_elevated() {
+            status_row = status_row.child(
+                control_button("buttons-relaunch-admin")
+                    .outline()
+                    .label("Redémarrer en administrateur")
+                    .tooltip("Relance DFWGHub avec les droits administrateur (invite UAC) : les clics réinjectés fonctionnent alors aussi vers les applications élevées comme DFWOptimizer et le remap n'est plus suspendu.")
+                    .on_click(cx.listener(|this, _, _, cx| match platform::relaunch_as_admin() {
+                        Ok(()) => {
+                            crate::tray::begin_quit();
+                            cx.quit();
+                        }
+                        Err(err) => this.toast(
+                            LogLevel::Warn,
+                            format!("Relance en administrateur impossible : {err}"),
+                        ),
+                    })),
+            );
+        }
         let body = v_flex()
             .w_full()
             .gap_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .child(routing_toggle)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_body()
-                            .text_color(pal.text_primary)
-                            .child("Activer les remappings de boutons définis dans le profil actif"),
-                    )
-                    .child(hook_status),
-            )
+            .child(status_row)
             .child(profile_row);
 
-        panel(pal, "Remappings (hook souris Windows)", "mouse-pointer-click", body)
+        panel(pal, "Remappings de boutons", "mouse-pointer-click", body)
     }
 
     /// Sous-onglet « Boutons » : schéma de la souris + panneau d'action.
@@ -653,11 +672,19 @@ impl GHubApp {
                 Tone::Warning,
                 "Remappings désactivés : les boutons suivent leur action native (ou celle du profil embarqué) tant que l'interrupteur « Activer les remappings » est éteint.",
             ));
+        } else if let Some(exe) = &shared.remap_suspended {
+            diagram = diagram.child(callout(
+                cx,
+                Tone::Warning,
+                format!(
+                    "Remap universel suspendu : {exe} est exécutée en administrateur et Windows y refuse les clics réinjectés. Les boutons suivent leur action native tant que cette application garde le focus ; le remap reprendra automatiquement ensuite. Pour garder le remap dans ces applications, utilisez « Redémarrer en administrateur »."
+                ),
+            ));
         } else if remap_active {
             diagram = diagram.child(callout(
                 cx,
                 Tone::Success,
-                "Remap universel actif : les 11 boutons sont pilotés par DFWGHub (mode hôte + espion 0x8110 + hook souris).",
+                "Remap universel actif : les boutons remappés passent par l'espion 0x8110 (muets côté firmware), les autres restent en entrée HID directe — sans hook ni réinjection.",
             ));
         } else if let Some(err) = &shared.remap_error {
             diagram = diagram.child(callout(

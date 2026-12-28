@@ -1016,7 +1016,8 @@ impl<T: Transport> Device<T> {
 // 0x8110 — Mouse button spy (espion de boutons)
 // ---------------------------------------------------------------------------
 //
-// Protocole vérifié en direct sur une G502 X PLUS (récepteur LIGHTSPEED) :
+// Protocole vérifié en direct sur une G502 X PLUS (récepteur LIGHTSPEED) et
+// recoupé avec les relevés matériels publiés (OpenLogi, G502 X PLUS) :
 //   fn 0  : nombre d'emplacements (0x0B sur la G502 X PLUS)
 //   fn 1  : démarre l'espion (paramètre [0x00])
 //   fn 2  : arrête l'espion
@@ -1024,28 +1025,32 @@ impl<T: Transport> Device<T> {
 //           HID envoyé au système en mode hôte, 0 = muet)
 //   fn 4  : écrit le mappage (16 octets, octets excédentaires à 0)
 //
-// Notifications (rapport long, non sollicitées) :
-//   11 <idx> <spy> 00 | 00 <mask_hi> <mask_lo> ...
-//   mask == 0 : relâchement ; sinon appui des emplacements dont le bit est
-//   levé. Sur la G502 X PLUS, l'emplacement S (1 à 8) correspond au bit
-//   S + 8 (bit 9 = emplacement 1 … bit 16 = emplacement 8).
+// Notifications (rapport long, non sollicitées, id d'événement 0) :
+//   11 <idx> <spy> 00 <mask_hi> <mask_lo> ...
+//   Le masque est un bitmap des emplacements actuellement tenus : bit S-1 =
+//   emplacement S (bit 0 = clic gauche, …, bit 10 = G7). L'espion est une
+//   simple écoute : il signale tous les boutons physiques, y compris ceux
+//   laissés en entrée directe ; en mode hôte, le mappage 0x8110 (0 = muet)
+//   décide ce qui atteint Windows. Les premiers relevés lisaient le masque
+//   un octet trop loin (bits 9 à 16) : seuls les emplacements 1 à 8
+//   paraissaient suivis et les rapports des emplacements 9 à 11 étaient
+//   rejetés.
 
-/// Premier emplacement suivi par l'espion (bit 9 de la notification).
+/// Premier emplacement suivi par l'espion (bit 0 de la notification).
 pub const SPY_SLOT_FIRST: u8 = 1;
-/// Nombre maximal d'emplacements signalés par l'espion.
-pub const SPY_SLOT_COUNT: u8 = 8;
+/// Nombre maximal d'emplacements représentables dans le masque de 16 bits.
+pub const SPY_SLOT_COUNT: u8 = 16;
 
-/// Masque de notification de l'emplacement `slot` (1..=8), s'il est suivi par
-/// l'espion : bit `slot + 8` (emplacement 1 → 0x0100 … emplacement 8 → 0x8000).
+/// Masque de notification de l'emplacement `slot` (1..=16) : bit `slot - 1`.
 pub fn spy_slot_bit(slot: u8) -> Option<u16> {
     if (SPY_SLOT_FIRST..=SPY_SLOT_COUNT).contains(&slot) {
-        Some(1u16 << (slot + 7))
+        Some(1u16 << (slot - 1))
     } else {
         None
     }
 }
 
-/// Emplacements (1..=8) dont le bit est levé dans un masque d'espion.
+/// Emplacements tenus d'après un masque d'espion (bit S-1 = emplacement S).
 pub fn spy_slots_of_mask(mask: u16) -> Vec<u8> {
     (SPY_SLOT_FIRST..=SPY_SLOT_COUNT)
         .filter(|slot| mask & spy_slot_bit(*slot).unwrap_or(0) != 0)
@@ -1053,19 +1058,19 @@ pub fn spy_slots_of_mask(mask: u16) -> Vec<u8> {
 }
 
 /// Interprète une notification de l'espion (rapport long). Renvoie le masque
-/// des emplacements appuyés (0 = relâchement), ou `None` si le rapport n'est
+/// des emplacements tenus (0 = tout relâché), ou `None` si le rapport n'est
 /// pas une notification de l'espion.
 pub fn parse_spy_notification(report: &[u8], device_index: u8, spy_index: u8) -> Option<u16> {
-    if report.len() < 7 || report[0] != crate::protocol::REPORT_LONG {
+    if report.len() < 6 || report[0] != crate::protocol::REPORT_LONG {
         return None;
     }
     if !crate::protocol::report_is_for_device(report, device_index) {
         return None;
     }
-    if report[2] != spy_index || report[3] != 0x00 || report[4] != 0x00 {
+    if report[2] != spy_index || report[3] != 0x00 {
         return None;
     }
-    Some(u16::from_be_bytes([report[5], report[6]]))
+    Some(u16::from_be_bytes([report[4], report[5]]))
 }
 
 impl<T: Transport> Device<T> {
@@ -1261,23 +1266,26 @@ mod tests {
     }
 
     #[test]
-    fn spy_slot_bit_matches_measured_layout() {
+    fn spy_slot_bit_and_mask_layout() {
         assert_eq!(spy_slot_bit(0), None);
-        assert_eq!(spy_slot_bit(1), Some(0x0100));
-        assert_eq!(spy_slot_bit(2), Some(0x0200));
-        assert_eq!(spy_slot_bit(3), Some(0x0400));
-        assert_eq!(spy_slot_bit(4), Some(0x0800));
-        assert_eq!(spy_slot_bit(5), Some(0x1000));
-        assert_eq!(spy_slot_bit(6), Some(0x2000));
-        assert_eq!(spy_slot_bit(7), Some(0x4000));
-        assert_eq!(spy_slot_bit(8), Some(0x8000));
-        assert_eq!(spy_slot_bit(9), None);
-        assert_eq!(spy_slots_of_mask(0x1000), vec![5]);
-        assert_eq!(spy_slots_of_mask(0x1400), vec![3, 5]);
-        assert_eq!(spy_slots_of_mask(0x0104), vec![1]);
+        assert_eq!(spy_slot_bit(1), Some(0x0001));
+        assert_eq!(spy_slot_bit(2), Some(0x0002));
+        assert_eq!(spy_slot_bit(3), Some(0x0004));
+        assert_eq!(spy_slot_bit(4), Some(0x0008));
+        assert_eq!(spy_slot_bit(5), Some(0x0010));
+        assert_eq!(spy_slot_bit(9), Some(0x0100));
+        assert_eq!(spy_slot_bit(10), Some(0x0200));
+        assert_eq!(spy_slot_bit(11), Some(0x0400));
+        assert_eq!(spy_slot_bit(12), Some(0x0800));
+        assert_eq!(spy_slot_bit(16), Some(0x8000));
+        assert_eq!(spy_slot_bit(17), None);
+        assert_eq!(spy_slots_of_mask(0x0010), vec![5]);
+        assert_eq!(spy_slots_of_mask(0x0410), vec![5, 11]);
+        assert_eq!(spy_slots_of_mask(0x0001), vec![1]);
         assert!(spy_slots_of_mask(0).is_empty());
-        // Les bits 1 à 8 ne sont jamais émis par la G502 X PLUS.
-        assert!(spy_slots_of_mask(0x00FF).is_empty());
+        // Les 11 boutons de la G502 X PLUS tiennent dans les bits 0 à 10.
+        let all: Vec<u8> = (1..=11).collect();
+        assert_eq!(spy_slots_of_mask(0x07FF), all);
     }
 
     #[test]
@@ -1289,22 +1297,23 @@ mod tests {
         report[3] = 0x00;
         report[4] = 0x00;
         report[5] = 0x10;
-        report[6] = 0x00;
-        assert_eq!(parse_spy_notification(&report, 0x01, 0x0C), Some(0x1000));
+        assert_eq!(parse_spy_notification(&report, 0x01, 0x0C), Some(0x0010));
+        // Appui simultané de G9 (bit 8) et G5 (bit 4) : octet haut non nul.
+        report[4] = 0x01;
+        report[5] = 0x10;
+        assert_eq!(parse_spy_notification(&report, 0x01, 0x0C), Some(0x0110));
         // Mauvais emplacement de fonction, autre périphérique, autre sous-ID.
         assert_eq!(parse_spy_notification(&report, 0x01, 0x0B), None);
         assert_eq!(parse_spy_notification(&report, 0x02, 0x0C), None);
-        report[4] = 0x01;
-        assert_eq!(parse_spy_notification(&report, 0x01, 0x0C), None);
-        report[4] = 0x00;
         report[3] = 0x08;
         assert_eq!(parse_spy_notification(&report, 0x01, 0x0C), None);
         // Relâchement.
         report[3] = 0x00;
+        report[4] = 0x00;
         report[5] = 0x00;
-        report[6] = 0x00;
         assert_eq!(parse_spy_notification(&report, 0x01, 0x0C), Some(0));
-        assert_eq!(parse_spy_notification(&report[..6], 0x01, 0x0C), None);
+        assert_eq!(parse_spy_notification(&report[..6], 0x01, 0x0C), Some(0));
+        assert_eq!(parse_spy_notification(&report[..5], 0x01, 0x0C), None);
     }
 
     #[test]

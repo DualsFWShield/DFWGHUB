@@ -21,13 +21,14 @@ fn default_hold() -> u32 {
     30
 }
 
-/// Action déclenchée par un bouton de la souris, via le hook souris de l'hôte.
+/// Action déclenchée par un bouton de la souris (remap universel par espion,
+/// ou hook souris de secours sur les périphériques sans espion 0x8110).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Binding {
     /// Laisse le bouton tel quel (comportement HID natif).
     Passthrough,
-    /// Avalé par le hook : le bouton ne fait plus rien.
+    /// Avalé (muet côté firmware) : le bouton ne fait plus rien.
     Disabled,
     /// Maintient une touche (et des modificateurs) tant que le bouton est pressé.
     Key {
@@ -224,7 +225,7 @@ pub struct Config {
     /// Bascule automatique de profil selon l'application au premier plan.
     #[serde(default)]
     pub auto_switch: bool,
-    /// Active les remappings de boutons via le hook souris Windows.
+    /// Active les remappings de boutons (remap universel par espion 0x8110).
     #[serde(default)]
     pub routing_enabled: bool,
     #[serde(default = "default_profiles")]

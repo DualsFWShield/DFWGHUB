@@ -589,8 +589,7 @@ impl Transport for SimulatedDevice {
                 report[1] = self.device_index;
                 report[2] = 11;
                 report[3] = 0x00;
-                report[4] = 0x00;
-                report[5..7].copy_from_slice(&mask.to_be_bytes());
+                report[4..6].copy_from_slice(&mask.to_be_bytes());
                 let n = report.len().min(buf.len());
                 buf[..n].copy_from_slice(&report[..n]);
                 return Ok(n);

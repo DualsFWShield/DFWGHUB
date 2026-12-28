@@ -13,10 +13,12 @@
 - **Aucune fenêtre de console** : `DFWGHub.exe` est une application fenêtrée (sous-système GUI) ; lancé depuis l'Explorateur ou l'installateur, il n'ouvre que son interface. Les sous-commandes CLI se rattachent à la console parente pour afficher leurs résultats.
 - **Vit dans la zone de notification** : fermer la fenêtre laisse DFWGHub tourner ; l'icône affiche en direct le pourcentage de batterie de la souris ; le menu de l'icône permet d'ouvrir, de mettre les remappings en pause ou de quitter proprement (la souris est rendue à son firmware).
 - **Se met à jour toute seule** : l'onglet « Mises à jour » interroge la dernière release GitHub, télécharge l'exécutable portable et remplace la version en cours, puis redémarre DFWGHub.
-- **56 tests automatisés** (27 pour la bibliothèque `logi-hid`, 29 pour `DFWGHub` dont 3 ignorés par défaut : un outil d'aperçu graphique et deux tests réseau réels).
+- **58 tests automatisés** (27 pour la bibliothèque `logi-hid`, 31 pour `DFWGHub` dont 3 ignorés par défaut : un outil d'aperçu graphique et deux tests réseau réels).
 - **Deux briques** : une bibliothèque HID++ 2.0 réutilisable (`crates/logi-hid`) et l'application (`crates/dfwghub`), pilotable en GUI ou en CLI.
 
 ## Installation
+
+Dépôt : [github.com/DualsFWShield/DFWGHUB](https://github.com/DualsFWShield/DFWGHUB).
 
 Deux formats sont publiés dans chaque release GitHub (**Releases** du dépôt) :
 
@@ -32,7 +34,7 @@ Une fois DFWGHub installé (installateur ou portable), plus besoin de retéléch
 | ![Périphériques](artifacts/dfwghub-peripheriques.png) Périphériques : identité, firmware, batterie, profils embarqués, fonctions HID++ | ![Capteurs & molette](artifacts/dfwghub-capteurs.png) Capteurs & molette : DPI, paliers, taux de rapport, SmartShift |
 | ![Boutons & macros](artifacts/dfwghub-boutons.png) Boutons & macros : schéma interactif, 11 boutons, actions | ![Éclairage](artifacts/dfwghub-eclairage.png) Éclairage RGB (expérimental) |
 | ![Profils & applications](artifacts/dfwghub-profils.png) Profils & applications : bascule par application, éditeur | ![Journal](artifacts/dfwghub-journal.png) Journal des opérations |
-| ![Mises à jour](artifacts/dfwghub-mises-a-jour.png) Mises à jour : version installée, dépôt GitHub, recherche et installation | Capture prise sans dépôt configuré : l'état « Aucun dépôt configuré » et l'encadré signalant un build local |
+| ![Mises à jour](artifacts/dfwghub-mises-a-jour.png) Mises à jour : version installée, dépôt GitHub, recherche et installation | Capture prise avant le renseignement du dépôt par défaut : l'encadré signale un build local |
 
 Captures prises en mode démo (`--demo`) : le périphérique affiché est simulé.
 
@@ -45,8 +47,10 @@ Captures prises en mode démo (`--demo`) : le périphérique affiché est simul�
 | DPI, paliers, taux de rapport | Vérifié sur matériel réel | Écritures/lectures réelles (3200 DPI, 1000 Hz) |
 | Profils embarqués (lecture, mode hôte, activation) | Vérifié sur matériel réel | Dump de la mémoire embarquée, CRC contrôlés ; **aucune écriture** en mémoire embarquée |
 | SmartShift | Lecture seule sur G502 X PLUS | La fonction 0x2121 répond en lecture mais n'accepte pas d'écriture sur ce modèle : l'interface l'indique |
-| Boutons : table des 11 emplacements et mappage 0x8110 | Vérifié sur matériel réel | Correspondance emplacement → bit d'espion → bouton établie par captures guidées ; mappage relu après écriture |
-| Remap universel des 11 boutons (mode hôte + espion 0x8110 + hook souris) | Vérifié sur matériel réel et simulateur | Hook et espion vus en direct ; test automatisé de bout en bout sur simulateur (pilotage, DPI Shift maintenu, restauration) |
+| Boutons : table des 11 emplacements, mappage 0x8110 et espion | Décodage corrigé, **à revalider sur matériel** | L'ancien décodage lisait le masque de l'espion un octet trop loin (bits 9 à 16) : seuls les emplacements 1 à 8 paraissaient suivis et G9/G8/G7 étaient rejetés. Le format retenu place le masque en octets 4–5 du rapport long (bit S-1 = emplacement S) sur les 11 boutons, d'après les relevés matériels publiés sur G502 X PLUS (OpenLogi) et la documentation communautaire ; mappage relu après écriture. Un passage physique des 11 boutons avec ce build reste à faire |
+| Remap universel hybride (mode hôte + mappage 0x8110 + espion, sans hook pour les boutons) | Simulateur ; **matériel à revalider** | Boutons en « défaut natif » à bouton HID standard sur canal direct (1 à 5) ; boutons remappés muets (canal 0) et lus par l'espion ; test automatisé de bout en bout sur simulateur (plan par profil, mise à jour à chaud, DPI Shift maintenu, restauration) |
+| Applications élevées (UIPI) et relance en administrateur | Logique testée sur simulateur | Remap suspendu et souris rendue au firmware quand une application plus élevée (DFWOptimizer en administrateur) a le focus ; bouton « Redémarrer en administrateur » et attente de l'ancienne instance avant démarrage du moteur |
+| Valorant / Vanguard | **Non testable ici** | Le pavé G → Ctrl passe par l'espion puis SendInput (comme G HUB) ; aucun risque de bannissement ne peut être garanti, comportement en jeu à vérifier |
 | Restauration à la sortie (pause, Quitter, Ctrl+C) | Vérifié sur simulateur + relecture réelle | Mappage usine et mode d'origine relus après arrêt du moteur ; test automatisé dédié |
 | Interface graphique GPUI (7 onglets) | Vérifiée en démo | Chaque onglet ouvert et capturé ; interactions souris/clavier testées par automatisation |
 | Batterie sur l'icône de notification | Rendue et testée, pas encore vue sur la vraie souris | Pastille arrondie colorée et chiffres blancs dessinés par GDI, relus sur planche d'aperçu en 16, 24 et 32 px ; couleurs, info-bulle et choix du pourcentage couverts par des tests ; le polling (20 s) et l'affichage réel dépendent de la lecture batterie du matériel |
@@ -73,34 +77,42 @@ Captures prises en mode démo (`--demo`) : le périphérique affiché est simul�
 
 ## Les 11 boutons remappables (G502 X PLUS)
 
-Un bouton physique n'est réellement remappable que si le logiciel peut à la fois **voir son appui** et **empêcher Windows de réagir à côté**. HID++ 2.0 offre les deux avec la fonction **0x8110 (Mouse Button Spy)** : on met la souris en mode hôte, on redirige chaque emplacement vers un bouton HID « muet » que Windows ignore, on démarre l'espion, et un hook souris global capture ces boutons pour les confier au moteur de DFWGHub, qui exécute la liaison choisie ou rejoue le comportement d'origine.
+Un bouton physique n'est réellement remappable que si le logiciel peut à la fois **voir son appui** et **empêcher Windows de réagir à côté**. HID++ 2.0 le permet avec la fonction **0x8110 (Mouse Button Spy)** : la souris passe en mode hôte, le mappage 0x8110 choisit pour chaque emplacement le canal HID que le firmware émet (0 = muet), et l'espion signale les appuis. DFWGHub applique un plan **hybride**, recalculé à chaud à chaque changement de profil ou de liaison :
 
-| Emplacement | Bouton | CID HID++ | Canal HID en remap universel | Comportement d'origine |
+- un bouton laissé en **« défaut natif »** dont l'action est un bouton souris standard garde son **canal HID direct** (1 clic gauche, 2 clic droit, 3 clic molette, 4 bouton X1, 5 bouton X2) : Windows et les jeux reçoivent l'entrée matérielle telle quelle, **sans hook ni réinjection** ;
+- un bouton **remappé** (touche, macro, désactivé, action) est mis **muet** (canal 0) : rien n'atteint Windows en parallèle, l'espion le signale et le moteur exécute la liaison ;
+- les emplacements sans bouton HID standard (pavé G / DPI Shift, inclinaisons, G9, G8, G7) passent par l'espion même en « défaut natif » : le moteur rejoue leur action d'origine.
+
+L'espion est une simple écoute : il signale aussi les boutons laissés en direct, que le moteur ignore grâce au masque de son plan. Pendant le remap universel, le hook souris global **laisse passer tous les clics** ; il ne sert plus qu'aux périphériques sans espion 0x8110.
+
+| Emplacement | Bouton | CID HID++ | En « défaut natif » | Si remappé |
 |---|---|---|---|---|
-| 1 | Clic gauche | `0050` | 6 (muet, lu par l'espion) | Clic gauche |
-| 2 | Clic droit | `0051` | 7 (muet, lu par l'espion) | Clic droit |
-| 3 | Clic molette | `0052` | 8 (muet, lu par l'espion) | Clic molette |
-| 4 | Palette arrière G4 | `0053` | 9 (muet, lu par l'espion) | Bouton X1 (retour) |
-| 5 | Pavé G (repose-pouce) | `00C3` | 10 (muet, lu par l'espion) | DPI Shift maintenu |
-| 6 | Palette avant G5 | `0056` | 11 (muet, lu par l'espion) | Bouton X2 (avancer) |
-| 7 | Inclinaison gauche | `005B` | 12 (muet, lu par l'espion) | Molette horizontale −120 |
-| 8 | Inclinaison droite | `005D` | 13 (muet, lu par l'espion) | Molette horizontale +120 |
-| 9 | G9 (sous la molette) | `00C4` | 3, puis hook souris | Profil suivant |
-| 10 | G8 (près du clic gauche) | `00C5` | 4, puis hook souris | DPI suivant |
-| 11 | G7 (bas) | `00C6` | 5, puis hook souris | DPI précédent |
+| 1 | Clic gauche | `0050` | Canal HID direct 1 (clic gauche) | Muet (canal 0) + espion |
+| 2 | Clic droit | `0051` | Canal HID direct 2 (clic droit) | Muet (canal 0) + espion |
+| 3 | Clic molette | `0052` | Canal HID direct 3 (clic molette) | Muet (canal 0) + espion |
+| 4 | Palette arrière G4 | `0053` | Canal HID direct 4 (X1 / retour) | Muet (canal 0) + espion |
+| 5 | Pavé G (repose-pouce) | `00C3` | Muet + espion (DPI Shift maintenu) | Muet (canal 0) + espion |
+| 6 | Palette avant G5 | `0056` | Canal HID direct 5 (X2 / avancer) | Muet (canal 0) + espion |
+| 7 | Inclinaison gauche | `005B` | Muet + espion (molette horizontale −120) | Muet (canal 0) + espion |
+| 8 | Inclinaison droite | `005D` | Muet + espion (molette horizontale +120) | Muet (canal 0) + espion |
+| 9 | G9 (sous la molette) | `00C4` | Muet + espion (profil suivant) | Muet (canal 0) + espion |
+| 10 | G8 (près du clic gauche) | `00C5` | Muet + espion (palier DPI suivant) | Muet (canal 0) + espion |
+| 11 | G7 (bas) | `00C6` | Muet + espion (palier DPI précédent) | Muet (canal 0) + espion |
 
 Notes :
 
-- Les emplacements 9 à 11 ne sont pas exposés par l'espion sur ce modèle : ils passent par les canaux X1/X2/clic molette, que le hook intercepte et avale pendant le remap.
+- **Format de l'espion** : la notification 0x8110 (rapport long) place le masque des boutons tenus en octets 4–5, bit S-1 = emplacement S ; il couvre les 11 boutons du G502 X PLUS. Ce format, recoupé avec les relevés matériels publiés (OpenLogi) et la documentation communautaire, corrige un décalage d'un octet de l'ancien décodage (qui ne voyait que 8 emplacements et rejetait G9/G8/G7) ; il doit être re-confirmé sur la souris avec ce build.
 - Le petit bouton rond au-dessus du G9, sous la molette, ne fait pas partie des 11 emplacements remappables.
-- Les événements injectés par DFWGHub lui-même sont ignorés par le hook (pas de boucle).
-- Le mappage usine du profil embarqué 1 (boutons 1 à 11 dans l'ordre) est conservé dans la mémoire de la souris : rien n'y est écrit.
+- Le mappage usine du profil embarqué 1 (boutons 1 à 11 dans l'ordre) est conservé dans la mémoire de la souris : rien n'y est écrit. À la pause ou à la sortie, DFWGHub réécrit le mappage usine et restaure le mode d'origine.
+- **Applications élevées (UIPI)** : Windows refuse les touches et clics réinjectés (SendInput) vers une application plus élevée que DFWGHub, par exemple DFWOptimizer lancée en administrateur. Tant qu'une telle application a le focus, DFWGHub suspend le remap et rend la souris au firmware : les boutons restent natifs et cliquables, puis le remap reprend automatiquement. Le bouton **« Redémarrer en administrateur »** de l'onglet Boutons & macros relance DFWGHub via l'invite UAC ; l'ancienne instance rend la souris avant que la nouvelle démarre (option interne `--wait-pid`).
+- **Valorant et anti-triche** : DFWGHub minimise les entrées synthétiques (aucune réinjection pour les boutons non remappés, hook qui laisse tout passer pendant le remap). Le pavé G → Ctrl reste une touche Ctrl envoyée par SendInput sur notification de l'espion, comme avec G HUB. Aucun risque de bannissement ne peut être garanti et Vanguard n'a pas pu être testé ici : à valider en jeu, DFWGHub lancé en administrateur si le jeu l'est aussi.
 
 ### Activer le remap universel
 
 1. Onglet **Boutons & macros**, interrupteur **« Activer les remappings des boutons définis dans le profil actif »**. Le réglage est enregistré dans la configuration (`routing_enabled`) et réappliqué au démarrage.
-2. Cliquer un point du schéma (ou une carte) puis choisir l'action dans le panneau de droite.
+2. Cliquer un point du schéma (ou une carte) puis choisir l'action dans le panneau de droite. Le mappage 0x8110 suit immédiatement les changements : un bouton repassé en « défaut natif » retrouve son canal direct, un bouton remappé devient muet et suivi par l'espion.
 3. En pause (interrupteur éteint, ou entrée **« Mettre les remappings en pause »** du menu de l'icône) : l'espion est arrêté, le mappage usine est réécrit, le mode d'origine est restauré, les actions maintenues sont relâchées.
+4. Si une application élevée doit aussi profiter du remap (ou si le jeu tourne en administrateur), utiliser **« Redémarrer en administrateur »** dans ce même onglet.
 
 ## Zone de notification
 
@@ -115,7 +127,7 @@ Notes :
 
 L'onglet **Mises à jour** évite de retélécharger l'installateur depuis GitHub à chaque fois :
 
-- **Dépôt source** : renseigner `propriétaire/dépôt` (ou l'URL GitHub complète) dans l'onglet ; la valeur est enregistrée dans `config.json` (`update_repo`). À défaut, la variable d'environnement `DFWGHUB_UPDATE_REPO` puis la constante `DEFAULT_UPDATE_REPO` de `crates/dfwghub/src/update.rs` sont utilisées (cette constante est vide tant que le dépôt GitHub n'est pas connu).
+- **Dépôt source** : renseigner `propriétaire/dépôt` (ou l'URL GitHub complète) dans l'onglet ; la valeur est enregistrée dans `config.json` (`update_repo`). À défaut, la variable d'environnement `DFWGHUB_UPDATE_REPO` puis la constante `DEFAULT_UPDATE_REPO` de `crates/dfwghub/src/update.rs` sont utilisées : par défaut **`DualsFWShield/DFWGHUB`**.
 - **Version** : chaque build publié par la CI porte l'identifiant `<version>-build.<N>` (exemple : `0.1.0-build.12`), intégré au binaire via `DFWGHUB_BUILD_ID`. La comparaison se fait sur la version puis sur le numéro de build, sans rétrogradation ; un build local sans identifiant (simple `0.1.0`) est considéré comme antérieur au premier build CI de la même version.
 - **Recherche** : au démarrage et via « Rechercher une mise à jour », DFWGHub interroge `https://api.github.com/repos/<dépôt>/releases/latest` en HTTPS (WinHTTP, proxy système). Un point coloré apparaît à côté de « Mises à jour » quand une version plus récente est publiée ; les notes de version sont affichées (2 000 premiers caractères).
 - **Installation** : « Installer la version X » télécharge la pièce jointe `DFWGHub-…-portable.exe` dans `%TEMP%`, vérifie sa taille et son en-tête exécutable, renomme l'exécutable courant en `DFWGHub.exe.old`, copie le nouveau, le relance puis ferme la fenêtre. DFWGHub passe alors par le même arrêt propre que « Quitter » (la souris est rendue à son firmware) et l'ancien fichier est supprimé au démarrage suivant.
@@ -155,7 +167,7 @@ DFWGHub profile apply Jeu
 DFWGHub profile auto --exe game.exe --dry-run
 DFWGHub macro add combo --name "Combo" --steps "down:CTRL; tap:C; up:CTRL; wait:100"
 DFWGHub macro run combo --delay-secs 3
-DFWGHub run                             # surveillance sans GUI : hook souris + bascule par application
+DFWGHub run                             # surveillance sans GUI : remap des boutons + bascule par application
 ```
 
 Toutes les commandes de lecture acceptent `--json`.
@@ -169,7 +181,8 @@ Toutes les commandes de lecture acceptent `--json`.
 
 ## Limites connues
 
-- **Parcours physique final** : les 11 emplacements et le hook ont été vérifiés sur la vraie souris lors des captures, et le remap complet est couvert par un test automatisé sur simulateur ; un essai complet avec l'application finale, tous boutons pressés à la main, reste à faire.
+- **Parcours physique final** : le remap complet est couvert par des tests automatisés sur simulateur (plan direct/muet par profil, espion filtré, mise à jour à chaud, DPI Shift maintenu, restauration, suspension face à une application élevée). Le décodage corrigé de l'espion et les canaux HID directs doivent être revalidés sur la vraie souris avec ce build, tous boutons pressés à la main ; le comportement dans Valorant/Vanguard n'a pas pu être testé ici.
+- **Anti-triche** : DFWGHub réduit au minimum les entrées synthétiques et le hook (laissé passant pendant le remap universel), mais aucun risque de bannissement ne peut être garanti ; le remap d'un bouton vers une touche reste un envoi SendInput, comme avec G HUB.
 - **SmartShift** : lecture seule sur le G502 X PLUS (l'écriture n'est pas acceptée par le firmware de ce modèle).
 - **Éclairage RGB** : expérimental, séquence non observée en vrai.
 - **Macros** : exécutées par envoi de touches synthétiques, non validées avec l'application réelle.
@@ -177,7 +190,7 @@ Toutes les commandes de lecture acceptent `--json`.
 - **Démarrage automatique** : non activé par défaut ; l'installateur propose l'option « Lancer au démarrage de session » (raccourci dans `shell:startup`), que l'on peut aussi ajouter à la main avec le build portable.
 - **Windows uniquement** pour le hook souris, la zone de notification, l'injection de touches et la mise à jour intégrée ; ailleurs, la CLI de lecture/écriture HID++ compile, mais le remap universel n'est pas disponible.
 - **Ligne de commande** : `DFWGHub.exe` étant une application fenêtrée, une sous-commande lancée dans une console interactive rend la main immédiatement ; sa sortie arrive juste après. Dans un pipe ou une redirection (`DFWGHub --version | Out-String`), elle est bien capturée.
-- **Mise à jour intégrée** : aucune signature n'est vérifiée au-delà du HTTPS ; l'installateur NSIS n'est pas utilisé (le portable remplace le binaire courant) ; le cycle complet téléchargement → remplacement → redémarrage reste à valider sur une release réellement publiée, le dépôt GitHub n'étant pas encore poussé.
+- **Mise à jour intégrée** : aucune signature n'est vérifiée au-delà du HTTPS ; l'installateur NSIS n'est pas utilisé (le portable remplace le binaire courant) ; le cycle complet téléchargement → remplacement → redémarrage reste à valider sur une release réellement publiée par la CI de `DualsFWShield/DFWGHUB`.
 - **Veille profonde** : après environ 3 minutes d'inactivité, la souris ne répond plus jusqu'à ce qu'on la réveille ; les commandes échouent alors avec « aucun périphérique HID++ 2.0 détecté ».
 - **Autres périphériques** : seul le G502 X PLUS a été testé ; les fonctions absentes sont simplement masquées ou signalées.
 
@@ -214,10 +227,10 @@ crates/
     build.rs           icône, informations de version et identifiant de build (DFWGHUB_BUILD_ID) intégrés dans DFWGHub.exe (Windows)
     src/main.rs        point d'entrée (CLI ou GUI)
     src/commands.rs    sous-commandes CLI
-    src/engine.rs      moteur : découverte, profils, remap universel, arrêt propre
-    src/platform.rs    hook souris Windows, injection, fenêtre au premier plan
+    src/engine.rs      moteur : découverte, profils, remap universel hybride (plan direct/muet + espion), arrêt propre
+    src/platform.rs    hook souris (secours), SendInput, fenêtre au premier plan, relance UAC
     src/tray.rs        icône (pastille de batterie), info-bulle et menu de la zone de notification
-    src/slots.rs       table canonique des 11 boutons
+    src/slots.rs       table canonique des 11 boutons et plan de mappage 0x8110
     src/model.rs       configuration, profils, macros, liaisons
     src/devops.rs      accès périphériques, aperçus
     src/update.rs      mise à jour intégrée : API GitHub (WinHTTP), téléchargement, remplacement, nettoyage
@@ -231,7 +244,7 @@ research/              sorties REA et références Solaar (le bundle de preuves 
 LICENSE                licence MIT
 ```
 
-Tests : `cargo test -q -p logi-hid` (27) et `cargo test -q -p dfwghub` (29, dont 3 ignorés par défaut : `dump_badge_previews` pour les aperçus de pastilles et `network_*` pour de vrais appels à l'API GitHub, à lancer avec `-- --ignored`). Build release : `cargo build --release -p dfwghub` (profil `opt-level = "s"`, LTO fine, `strip`), avec `DFWGHUB_BUILD_ID=0.1.0-build.N` pour un build de type CI.
+Tests : `cargo test -q -p logi-hid` (27) et `cargo test -q -p dfwghub` (31, dont 3 ignorés par défaut : `dump_badge_previews` pour les aperçus de pastilles et `network_*` pour de vrais appels à l'API GitHub, à lancer avec `-- --ignored`). Build release : `cargo build --release -p dfwghub` (profil `opt-level = "s"`, LTO fine, `strip`), avec `DFWGHUB_BUILD_ID=0.1.0-build.N` pour un build de type CI.
 
 Exemple de sonde matérielle en lecture seule : `cargo run -p logi-hid --example probe`.
 

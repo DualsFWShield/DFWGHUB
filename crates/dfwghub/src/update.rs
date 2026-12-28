@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Deserialize;
 
 /// Dépôt GitHub (« propriétaire/dépôt ») publiant les releases, utilisé quand
-/// `update_repo` n'est pas défini dans la configuration. Vide : non configuré.
-pub const DEFAULT_UPDATE_REPO: &str = "";
+/// `update_repo` n'est pas défini dans la configuration.
+pub const DEFAULT_UPDATE_REPO: &str = "DualsFWShield/DFWGHUB";
 /// Variable d'environnement prioritaire sur `DEFAULT_UPDATE_REPO`.
 pub const UPDATE_REPO_ENV: &str = "DFWGHUB_UPDATE_REPO";
 /// Identifiant de build injecté par la CI (ex. « 0.1.0-build.12 ») ; vide pour

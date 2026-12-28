@@ -1,14 +1,21 @@
 //! Table canonique des 11 boutons physiques de la G502 X PLUS (et des souris
 //! Logitech équipées de l'espion 0x8110) pour le remap « contrôle total ».
 //!
-//! En mode hôte avec un mappage personnalisé (0x8110 fn 4) :
-//!   - emplacements 1 à 8 → boutons HID 6 à 13 (ignorés par Windows, donc
-//!     sans effet fantôme) ; l'espion 0x8110 signale leurs appuis (bit 9 à 16) ;
-//!   - emplacement 9 (G9) → bouton HID 3 (clic molette) ;
-//!   - emplacement 10 (G8) → bouton HID 4 (X1) ;
-//!   - emplacement 11 (G7) → bouton HID 5 (X2).
-//! Les canaux HID 3/4/5 sont interceptés par le hook souris Windows, qui les
-//! traduit en événements d'emplacement pour le moteur.
+//! Principe hybride (mode hôte + mappage 0x8110 + espion) :
+//!   - un emplacement laissé en « défaut natif » dont l'action est un bouton
+//!     souris standard garde son **canal HID direct** (1 = clic gauche,
+//!     2 = clic droit, 3 = clic molette, 4 = X1, 5 = X2) : Windows et les jeux
+//!     reçoivent l'entrée matérielle telle quelle, sans hook ni réinjection ;
+//!   - tout emplacement remappé (touche, macro, désactivé…) est mis **muet**
+//!     (canal 0) : l'espion 0x8110 signale son appui au moteur, qui exécute
+//!     la liaison, et rien n'atteint Windows en parallèle ;
+//!   - les emplacements sans bouton HID standard (pavé G / DPI Shift,
+//!     inclinaisons, G9, G8, G7) passent aussi par l'espion, y compris en
+//!     « défaut », pour que le moteur rejoue leur action native.
+//!
+//! L'espion est une simple écoute : il signale tous les emplacements tenus
+//! (bit S-1 = emplacement S), même ceux laissés en entrée directe ; le moteur
+//! ne traite que les bits de son masque de plan.
 
 /// Un emplacement de bouton physique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,13 +53,35 @@ pub fn slot_for_cid(cid: u16) -> Option<u8> {
         .map(|entry| entry.slot)
 }
 
+/// Nombre d'emplacements de la table (G502 X PLUS).
+pub const SLOT_COUNT: u8 = 11;
+
 /// Mappage usine des emplacements : chaque emplacement émet son numéro de bouton HID.
 pub const DEFAULT_MAPPING: [u8; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
-/// Mappage utilisé pendant le remap : emplacements 1..8 muets côté Windows
-/// (boutons HID 6..13), emplacements 9, 10, 11 sur les canaux du hook
-/// (HID 3 = clic molette, HID 4 = X1, HID 5 = X2).
-pub const REMAP_MAPPING: [u8; 11] = [6, 7, 8, 9, 10, 11, 12, 13, 3, 4, 5];
+/// Canal HID « muet » du mappage 0x8110 : en mode hôte, l'emplacement n'émet
+/// plus aucun rapport HID standard (Windows et les jeux ne le voient pas),
+/// mais l'espion 0x8110 continue de signaler ses appuis au moteur.
+pub const MUTE_CHANNEL: u8 = 0;
+
+/// Canal HID direct d'un emplacement dont l'action native est un bouton
+/// souris standard : laissé en « défaut », il est transmis tel quel à Windows
+/// et aux jeux (aucun hook, aucune réinjection).
+///   1 clic gauche → 1, 2 clic droit → 2, 3 clic molette → 3,
+///   4 palette arrière (G4) → 4 (X1), 6 palette avant (G5) → 5 (X2).
+/// Les emplacements 5 (pavé G / DPI Shift), 7-8 (inclinaisons) et 9-11
+/// (G9/G8/G7) n'ont pas de bouton HID standard équivalent : ils restent
+/// pilotés par DFWGHub via l'espion, même en « défaut ».
+pub fn direct_channel(slot: u8) -> Option<u8> {
+    match slot {
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        6 => Some(5),
+        _ => None,
+    }
+}
 
 /// CID logique d'un emplacement (0 si l'emplacement est hors plage).
 pub fn slot_cid(slot: u8) -> u16 {
@@ -63,15 +92,24 @@ pub fn slot_cid(slot: u8) -> u16 {
         .unwrap_or(0)
 }
 
-/// Emplacement associé à un bouton HID du canal du hook (3, 4 ou 5), ou None.
-/// 3 (clic molette) → G9 (emplacement 9), 4 (X1) → G8 (10), 5 (X2) → G7 (11).
-pub fn hid_button_slot(hid_button: u16) -> Option<u8> {
-    match hid_button {
-        3 => Some(BUTTON_SLOTS[8].slot),
-        4 => Some(BUTTON_SLOTS[9].slot),
-        5 => Some(BUTTON_SLOTS[10].slot),
-        _ => None,
+/// Construit le plan de mappage 0x8110 pour une configuration de boutons :
+/// renvoie le mappage par emplacement (canal direct ou muet) et le masque des
+/// emplacements dont les appuis sont traités par le moteur.
+/// `passthrough(slot)` est vrai quand l'emplacement garde son comportement
+/// « défaut natif ».
+pub fn plan(passthrough: impl Fn(u8) -> bool) -> ([u8; 11], u16) {
+    let mut mapping = [MUTE_CHANNEL; 11];
+    let mut engine_mask = 0u16;
+    for slot in 1..=SLOT_COUNT {
+        if passthrough(slot) {
+            if let Some(channel) = direct_channel(slot) {
+                mapping[usize::from(slot - 1)] = channel;
+                continue;
+            }
+        }
+        engine_mask |= logi_hid::spy_slot_bit(slot).unwrap_or(0);
     }
+    (mapping, engine_mask)
 }
 
 #[cfg(test)]
@@ -79,22 +117,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mapping_routes_first_eight_slots_through_silent_hid_buttons() {
-        for index in 0..8 {
-            assert!((6..=13).contains(&REMAP_MAPPING[index]), "emplacement {} doit être muet", index + 1);
-            assert_eq!(hid_button_slot(REMAP_MAPPING[index] as u16), None);
+    fn direct_channels_are_distinct_and_standard() {
+        // Clics et palettes non remappés : canaux HID standard 1 à 5, sans collision.
+        let direct: Vec<(u8, u8)> = (1..=SLOT_COUNT)
+            .filter_map(|slot| direct_channel(slot).map(|channel| (slot, channel)))
+            .collect();
+        assert_eq!(direct, vec![(1, 1), (2, 2), (3, 3), (4, 4), (6, 5)]);
+        // Pavé G, inclinaisons et G9/G8/G7 : pas de canal HID direct.
+        for slot in [5, 7, 8, 9, 10, 11] {
+            assert_eq!(direct_channel(slot), None, "emplacement {slot}");
         }
-        // Les trois derniers emplacements passent par les canaux du hook.
-        for index in 8..11 {
-            let channel = REMAP_MAPPING[index] as u16;
-            assert!(matches!(channel, 3..=5));
-            assert_eq!(hid_button_slot(channel), Some(BUTTON_SLOTS[index].slot));
+        // Le canal 0 est réservé au mode muet ; aucun canal direct ne l'utilise.
+        assert!(direct.iter().all(|(_, channel)| *channel != MUTE_CHANNEL));
+    }
+
+    #[test]
+    fn plan_all_default_keeps_mouse_buttons_direct() {
+        let (mapping, mask) = plan(|_| true);
+        assert_eq!(mapping, [1, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0]);
+        // Seuls les emplacements sans bouton HID standard sont suivis par le moteur.
+        let expected: u16 = [5, 7, 8, 9, 10, 11]
+            .iter()
+            .map(|slot| logi_hid::spy_slot_bit(*slot).unwrap())
+            .fold(0, |acc, bit| acc | bit);
+        assert_eq!(mask, expected);
+        assert_eq!(mask, 0x07D0);
+        // Les emplacements directs (1,2,3,4,6) ne sont jamais traités par le moteur.
+        for slot in [1, 2, 3, 4, 6] {
+            assert_eq!(mask & logi_hid::spy_slot_bit(slot).unwrap(), 0, "emplacement {slot}");
         }
-        // Aucun canal du hook n'est utilisé par deux emplacements.
-        let mut channels: Vec<u8> = REMAP_MAPPING[8..].to_vec();
-        channels.sort_unstable();
-        channels.dedup();
-        assert_eq!(channels.len(), 3);
+    }
+
+    #[test]
+    fn plan_remapped_slots_are_muted_and_followed() {
+        // Tous les emplacements remappés sauf le clic droit et la palette arrière.
+        let (mapping, mask) = plan(|slot| matches!(slot, 2 | 4));
+        assert_eq!(mapping, [0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(mask, 0x07FF ^ 0x0002 ^ 0x0008);
+        // Aucun emplacement remappé ne laisse de canal HID actif.
+        for slot in [1, 3, 5, 6, 7, 8, 9, 10, 11] {
+            assert_eq!(mapping[usize::from(slot - 1)], MUTE_CHANNEL, "emplacement {slot}");
+            assert_ne!(mask & logi_hid::spy_slot_bit(slot).unwrap(), 0, "emplacement {slot}");
+        }
     }
 
     #[test]
@@ -111,7 +175,7 @@ mod tests {
         assert_eq!(cids.len(), 11);
         assert_eq!(slot_cid(0), 0);
         assert_eq!(slot_cid(12), 0);
-        // Les CID historiques du hook restent associés aux mêmes boutons physiques.
+        // Les CID historiques restent associés aux mêmes boutons physiques.
         assert_eq!(slot_cid(3), 0x0052);
         assert_eq!(slot_cid(4), 0x0053);
         assert_eq!(slot_cid(6), 0x0056);

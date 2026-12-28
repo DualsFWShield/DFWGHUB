@@ -44,12 +44,15 @@ pub enum MouseButton {
 }
 
 /// Réémet un appui ou un relâchement de bouton souris via SendInput.
-pub fn send_mouse_button(button: MouseButton, down: bool) {
+/// Renvoie faux si Windows refuse la réinjection (application au premier plan
+/// plus élevée que DFWGHub, par exemple).
+pub fn send_mouse_button(button: MouseButton, down: bool) -> bool {
     imp::send_mouse_button(button, down)
 }
 
 /// Réémet un cran de molette horizontale (delta en unités WHEEL_DELTA, ±120).
-pub fn send_horizontal_wheel(delta: i32) {
+/// Renvoie faux si Windows refuse la réinjection.
+pub fn send_horizontal_wheel(delta: i32) -> bool {
     imp::send_horizontal_wheel(delta)
 }
 
@@ -58,6 +61,25 @@ pub fn send_horizontal_wheel(delta: i32) {
 /// des boutons pilotés par l'espion.
 pub fn send_chord(vk: u16, ctrl: bool, alt: bool, shift: bool, win: bool, down: bool) {
     imp::send_chord(vk, ctrl, alt, shift, win, down)
+}
+
+/// Vrai si DFWGHub s'exécute déjà avec des droits administrateur (intégrité
+/// élevée) : Windows accepte alors les réinjections vers toutes les applications.
+pub fn is_elevated() -> bool {
+    imp::is_elevated()
+}
+
+/// Relance DFWGHub en administrateur (invite UAC). La nouvelle instance reçoit
+/// `--wait-pid <pid>` pour attendre la fin de celle-ci avant de démarrer son
+/// moteur : la souris est ainsi rendue proprement, sans double pilote.
+pub fn relaunch_as_admin() -> Result<(), String> {
+    imp::relaunch_as_admin()
+}
+
+/// Attend la fin du processus `pid`, au plus `timeout`. Renvoie vrai s'il
+/// s'est terminé (ou s'il n'existe plus).
+pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    imp::wait_for_process_exit(pid, timeout)
 }
 
 #[cfg(windows)]
@@ -70,11 +92,17 @@ mod imp {
     use std::thread;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
         KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEINPUT, MOUSEEVENTF_HWHEEL,
@@ -83,13 +111,12 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-        SetWindowsHookExW, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_MBUTTONDOWN, WM_MBUTTONUP,
-        WM_XBUTTONDOWN, WM_XBUTTONUP,
+        SetWindowsHookExW, MSG, MSLLHOOKSTRUCT, SW_SHOWNORMAL, WH_MOUSE_LL, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     use crate::engine::{Command, HostAction, RoutingState, SharedState};
     use crate::model::{char_to_vk, key_to_vk, Binding, MacroStep};
-    use crate::slots::hid_button_slot;
     use super::MouseButton;
 
     pub struct PlatformHandle {
@@ -215,7 +242,8 @@ mod imp {
     }
 
     /// Envoie un événement souris brut (bouton ou molette horizontale).
-    fn send_mouse(flags: u32, data: u32) {
+    /// Renvoie faux si Windows refuse la réinjection.
+    fn send_mouse(flags: u32, data: u32) -> bool {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -229,12 +257,10 @@ mod imp {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) != 0 }
     }
 
-    pub(super) fn send_mouse_button(button: MouseButton, down: bool) {
+    pub(super) fn send_mouse_button(button: MouseButton, down: bool) -> bool {
         let (flags, data) = match (button, down) {
             (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -247,11 +273,11 @@ mod imp {
             (MouseButton::X2, true) => (MOUSEEVENTF_XDOWN, XBUTTON2 as u32),
             (MouseButton::X2, false) => (MOUSEEVENTF_XUP, XBUTTON2 as u32),
         };
-        send_mouse(flags, data);
+        send_mouse(flags, data)
     }
 
-    pub(super) fn send_horizontal_wheel(delta: i32) {
-        send_mouse(MOUSEEVENTF_HWHEEL, delta as u32);
+    pub(super) fn send_horizontal_wheel(delta: i32) -> bool {
+        send_mouse(MOUSEEVENTF_HWHEEL, delta as u32)
     }
 
     pub(super) fn send_chord(vk: u16, ctrl: bool, alt: bool, shift: bool, win: bool, down: bool) {
@@ -290,8 +316,11 @@ mod imp {
         if info.flags & LLMHF_INJECTED_FLAGS != 0 {
             return pass(code, wparam, lparam);
         }
-        // Remap universel : en mode hôte avec mappage personnalisé, les canaux
-        // clic molette / X1 / X2 transportent respectivement G9 / G8 / G7.
+        // Remap universel actif : le hook ne détourne plus aucun clic. Les
+        // boutons laissés en « défaut natif » gardent leur canal HID direct
+        // (Windows et les jeux reçoivent l'entrée matérielle telle quelle) ;
+        // les boutons remappés sont muets côté firmware et lus par l'espion
+        // 0x8110 dans le moteur.
         let host_remap = HOOK_CTX.get().is_some_and(|ctx| {
             ctx.routing
                 .read()
@@ -299,27 +328,6 @@ mod imp {
                 .unwrap_or(false)
         });
         if host_remap {
-            let event = match message {
-                WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                    let button = (info.mouseData >> 16) & 0xFFFF;
-                    // X1 = bouton HID 4, X2 = bouton HID 5.
-                    let channel = if button == 1 { 4 } else if button == 2 { 5 } else { return pass(code, wparam, lparam) };
-                    hid_button_slot(channel).map(|slot| (slot, message == WM_XBUTTONDOWN))
-                }
-                WM_MBUTTONDOWN | WM_MBUTTONUP => {
-                    hid_button_slot(3).map(|slot| (slot, message == WM_MBUTTONDOWN))
-                }
-                _ => None,
-            };
-            if let Some((slot, down)) = event {
-                if let Some(ctx) = HOOK_CTX.get() {
-                    if let Ok(tx) = ctx.tx.lock() {
-                        let _ = tx.send(Command::ButtonEvent { slot, down });
-                    }
-                }
-                // Le moteur décide : action configurée, ou clic natif réémis.
-                return 1;
-            }
             return pass(code, wparam, lparam);
         }
         let (cid, down) = match message {
@@ -444,6 +452,153 @@ mod imp {
         }
     }
 
+    /// Niveau d'intégrité (dernier sous-autorité du SID obligatoire) du jeton
+    /// d'un processus ; `None` si le processus ne peut pas être interrogé.
+    /// `pid == 0` désigne le processus courant.
+    pub(super) fn integrity_level(pid: u32) -> Option<u32> {
+        unsafe {
+            let own = pid == 0;
+            let process = if own {
+                GetCurrentProcess()
+            } else {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            };
+            if process.is_null() {
+                return None;
+            }
+            let mut token: HANDLE = null_mut();
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            if !own {
+                CloseHandle(process);
+            }
+            if opened == 0 || token.is_null() {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut needed);
+            // Tampon aligné sur 8 octets pour recevoir TOKEN_MANDATORY_LABEL.
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+            let length = (buffer.len() * 8).min(u32::MAX as usize) as u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            let sid = label.Label.Sid;
+            if sid.is_null() {
+                return None;
+            }
+            let count = *GetSidSubAuthorityCount(sid);
+            if count == 0 {
+                return None;
+            }
+            Some(*GetSidSubAuthority(sid, u32::from(count - 1)))
+        }
+    }
+
+    /// Vrai si l'application au premier plan est plus élevée que DFWGHub
+    /// (lancee en administrateur, par exemple) : Windows y refuse les clics
+    /// réinjectés par SendInput, le remap universel doit donc être suspendu.
+    pub(super) fn foreground_blocks_injection() -> bool {
+        const INTEGRITY_HIGH: u32 = 0x3000;
+        // Un DFWGHub lancé en administrateur (High) peut réinjecter partout.
+        static OWN_LEVEL: OnceLock<Option<u32>> = OnceLock::new();
+        let Some(own_level) = *OWN_LEVEL.get_or_init(|| integrity_level(0)) else {
+            return false;
+        };
+        if own_level >= INTEGRITY_HIGH {
+            return false;
+        }
+        unsafe {
+            let hwnd: HWND = GetForegroundWindow();
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+            match integrity_level(pid) {
+                Some(level) => level > own_level,
+                // Processus système ou protégé, hors de portée de SendInput :
+                // mieux vaut rendre les boutons au firmware que les avaler.
+                None => true,
+            }
+        }
+    }
+    /// Vrai si le processus courant a une intégrité élevée (administrateur).
+    pub(super) fn is_elevated() -> bool {
+        const INTEGRITY_HIGH: u32 = 0x3000;
+        integrity_level(0).is_some_and(|level| level >= INTEGRITY_HIGH)
+    }
+
+    /// Relance l'exécutable courant avec le verbe `runas` (invite UAC).
+    pub(super) fn relaunch_as_admin() -> Result<(), String> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("chemin de l'exécutable : {err}"))?;
+        let exe_w: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut params = format!("--wait-pid {}", std::process::id());
+        if std::env::args().any(|arg| arg == "--demo") {
+            params.push_str(" --demo");
+        }
+        let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+        let verb: Vec<u16> = OsStr::new("runas")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                exe_w.as_ptr(),
+                params_w.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "élévation refusée ou impossible (code {})",
+                result as isize
+            ))
+        }
+    }
+
+    /// Attend la fin du processus `pid` (au plus `timeout`).
+    pub(super) fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+        // Droit d'attente sur un processus (windows-sys 0.61 ne l'expose pas).
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        unsafe {
+            let process = OpenProcess(SYNCHRONIZE, 0, pid);
+            if process.is_null() {
+                // Processus déjà terminé ou inaccessible : rien à attendre.
+                return true;
+            }
+            let millis = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+            let result = WaitForSingleObject(process, millis);
+            CloseHandle(process);
+            result == WAIT_OBJECT_0
+        }
+    }
+
     pub(super) fn start(
         tx: Sender<Command>,
         routing: Arc<RwLock<RoutingState>>,
@@ -495,6 +650,7 @@ mod imp {
             .name("ghub-foreground".to_string())
             .spawn(move || {
                 let mut last: Option<String> = None;
+                let mut last_blocked: Option<bool> = None;
                 loop {
                     if let Some(exe) = foreground_exe() {
                         // Quand notre propre fenêtre a le focus, on conserve le profil courant.
@@ -503,6 +659,15 @@ mod imp {
                                 return;
                             }
                             last = Some(exe);
+                        }
+                    }
+                    // Application plus élevée que DFWGHub au premier plan : ses
+                    // clics réinjectés seraient bloqués (UIPI), on suspend le remap.
+                    let blocked = foreground_blocks_injection();
+                    if last_blocked != Some(blocked) {
+                        last_blocked = Some(blocked);
+                        if tx.send(Command::InjectionBlocked(blocked)).is_err() {
+                            return;
                         }
                     }
                     thread::sleep(Duration::from_millis(350));
@@ -542,11 +707,41 @@ mod imp {
         Err("exécution de macros disponible uniquement sous Windows".to_string())
     }
 
-    pub(super) fn send_mouse_button(_button: super::MouseButton, _down: bool) {}
+    pub(super) fn send_mouse_button(_button: super::MouseButton, _down: bool) -> bool {
+        true
+    }
 
-    pub(super) fn send_horizontal_wheel(_delta: i32) {}
+    pub(super) fn send_horizontal_wheel(_delta: i32) -> bool {
+        true
+    }
+
+    pub(super) fn foreground_blocks_injection() -> bool {
+        false
+    }
 
     pub(super) fn send_chord(_vk: u16, _ctrl: bool, _alt: bool, _shift: bool, _win: bool, _down: bool) {}
+
+    pub(super) fn is_elevated() -> bool {
+        false
+    }
+
+    pub(super) fn relaunch_as_admin() -> Result<(), String> {
+        Err("élévation disponible uniquement sous Windows".to_string())
+    }
+
+    pub(super) fn wait_for_process_exit(_pid: u32, _timeout: std::time::Duration) -> bool {
+        true
+    }
 }
 
 pub use imp::PlatformHandle;
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn own_process_integrity_level_is_readable() {
+        let level =
+            super::imp::integrity_level(0).expect("niveau d'intégrité du processus courant");
+        assert!(level >= 0x1000, "niveau inattendu : {level:#x}");
+    }
+}
+
