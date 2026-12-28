@@ -230,9 +230,18 @@ mod imp {
 
     /// Pixels BGRA (lignes de haut en bas) d'une pastille arrondie colorée
     /// portant `text` en chiffres blancs, pour un carré de `size` pixels.
+    ///
+    /// Le texte est d'abord rasterisé par GDI dans un bitmap plus grand, puis
+    /// sa boîte d'encre réelle (les pixels effectivement peints, pas la boîte
+    /// de ligne de la police qui réserve de la place sous la ligne de base)
+    /// est recentrée sur le carré. Le recentrage est sous-pixel (échantillon
+    /// bilinéaire) pour que les chiffres restent pile au milieu même quand la
+    /// largeur d'encre et la taille de l'icône n'ont pas la même parité.
     pub(super) fn badge_pixels(text: &str, color: [u8; 3], size: i32) -> Option<Vec<u8>> {
         unsafe {
-            let Some((text_bmp, text_bits)) = create_dib(size) else {
+            let pad = (size / 3).max(6);
+            let src_size = size + 2 * pad;
+            let Some((text_bmp, text_bits)) = create_dib(src_size) else {
                 return None;
             };
             let mut pixels = vec![0u8; (size * size * 4) as usize];
@@ -284,7 +293,7 @@ mod imp {
             };
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0x00FF_FFFF); // RGB(255, 255, 255)
-            let mut rect = RECT { left: 0, top: 0, right: size, bottom: size };
+            let mut rect = RECT { left: 0, top: 0, right: src_size, bottom: src_size };
             let units: Vec<u16> = text.encode_utf16().collect();
             DrawTextW(
                 dc,
@@ -300,29 +309,85 @@ mod imp {
                 DeleteObject(font as HGDIOBJ);
             }
 
-            // 3. Composition « texte blanc par-dessus la pastille » (source-over).
-            for index in 0..(size * size) as usize {
-                let offset = index * 4;
-                let r = *text_bits.add(offset) as f32;
-                let g = *text_bits.add(offset + 1) as f32;
-                let b = *text_bits.add(offset + 2) as f32;
-                let t = r.max(g).max(b) / 255.0;
-                if t <= 0.0 {
-                    continue;
+            // 3. Couverture du texte (0..1) et boîte d'encre réelle.
+            let src_area = (src_size * src_size) as usize;
+            let mut coverage = vec![0f32; src_area];
+            // Seuil d'encre : ignore le voile d'anticrénelage quasi transparent.
+            const INK: f32 = 0.06;
+            let (mut left, mut top, mut right, mut bottom) = (src_size, src_size, -1, -1);
+            for y in 0..src_size {
+                for x in 0..src_size {
+                    let index = (y * src_size + x) as usize;
+                    let offset = index * 4;
+                    let r = *text_bits.add(offset);
+                    let g = *text_bits.add(offset + 1);
+                    let b = *text_bits.add(offset + 2);
+                    let value = r.max(g).max(b) as f32 / 255.0;
+                    coverage[index] = value;
+                    if value > INK {
+                        left = left.min(x);
+                        right = right.max(x);
+                        top = top.min(y);
+                        bottom = bottom.max(y);
+                    }
                 }
-                let a = pixels[offset + 3] as f32 / 255.0;
-                let out_a = t + a * (1.0 - t);
-                if out_a <= 0.0 {
-                    continue;
-                }
-                for channel in 0..3 {
-                    let base = pixels[offset + channel] as f32;
-                    let mixed = ((255.0 * t + base * a * (1.0 - t)) / out_a).clamp(0.0, 255.0);
-                    pixels[offset + channel] = mixed.round() as u8;
-                }
-                pixels[offset + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
             DeleteObject(text_bmp as HGDIOBJ);
+            if right < left || bottom < top {
+                // Aucun pixel de texte (police indisponible ?) : pastille seule.
+                return Some(pixels);
+            }
+
+            // Origine source pour que le centre de la boîte d'encre coïncide
+            // avec le centre de la pastille.
+            let center_x = (left + right + 1) as f32 / 2.0;
+            let center_y = (top + bottom + 1) as f32 / 2.0;
+            let origin_x = center_x - size as f32 / 2.0;
+            let origin_y = center_y - size as f32 / 2.0;
+
+            // 4. Composition « texte blanc par-dessus la pastille » (source-over),
+            // avec rééchantillonnage bilinéaire pour le recentrage sous-pixel.
+            let sample = |x: f32, y: f32| -> f32 {
+                // Coordonnées en unités de pixels source (pixel i = [i, i+1]).
+                let fx = x - 0.5;
+                let fy = y - 0.5;
+                let x0 = fx.floor() as i32;
+                let y0 = fy.floor() as i32;
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let at = |ix: i32, iy: i32| -> f32 {
+                    if ix < 0 || iy < 0 || ix >= src_size || iy >= src_size {
+                        0.0
+                    } else {
+                        coverage[(iy * src_size + ix) as usize]
+                    }
+                };
+                let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+                let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+                top * (1.0 - ty) + bottom * ty
+            };
+            for y in 0..size {
+                for x in 0..size {
+                    let t = sample(origin_x + x as f32 + 0.5, origin_y + y as f32 + 0.5);
+                    if t <= 0.0 {
+                        continue;
+                    }
+                    let offset = ((y * size + x) * 4) as usize;
+                    let a = pixels[offset + 3] as f32 / 255.0;
+                    let out_a = t + a * (1.0 - t);
+                    if out_a <= 0.0 {
+                        continue;
+                    }
+                    for channel in 0..3 {
+                        let base = pixels[offset + channel] as f32;
+                        let mixed =
+                            ((255.0 * t + base * a * (1.0 - t)) / out_a).clamp(0.0, 255.0);
+                        pixels[offset + channel] = mixed.round() as u8;
+                    }
+                    pixels[offset + 3] =
+                        (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
             Some(pixels)
         }
     }
@@ -834,6 +899,47 @@ mod tests {
                 })
                 .count();
             assert!(bright_white > 8, "texte blanc visible pour « {text} » ({bright_white} px)");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn digits_are_centered_in_the_badge() {
+        // La boîte d'encre des chiffres (pixels éclaircis par le texte blanc)
+        // doit laisser des marges gauches/droites et hautes/basses égales à un
+        // pixel près, pour 1, 2 et 3 chiffres et toutes les tailles d'icône.
+        let color = badge_color(44, false);
+        for size in [16i32, 20, 24, 32, 48] {
+            for text in ["7", "44", "100"] {
+                let pixels = imp::badge_pixels(text, color, size).expect("pixels dessinés");
+                let coverage = |x: i32, y: i32| -> f32 {
+                    let offset = ((y * size + x) * 4) as usize;
+                    let r = pixels[offset + 2] as f32;
+                    let base = color[0] as f32;
+                    ((r - base) / (255.0 - base)).clamp(0.0, 1.0)
+                };
+                let (mut left, mut top, mut right, mut bottom) = (size, size, -1, -1);
+                for y in 0..size {
+                    for x in 0..size {
+                        if coverage(x, y) > 0.15 {
+                            left = left.min(x);
+                            right = right.max(x);
+                            top = top.min(y);
+                            bottom = bottom.max(y);
+                        }
+                    }
+                }
+                assert!(right >= left, "texte visible pour « {text} » à {size} px");
+                let left_margin = left;
+                let right_margin = size - 1 - right;
+                let top_margin = top;
+                let bottom_margin = size - 1 - bottom;
+                assert!(
+                    (left_margin - right_margin).abs() <= 1
+                        && (top_margin - bottom_margin).abs() <= 1,
+                    "« {text} » à {size} px non centré : marges G/D {left_margin}/{right_margin}, H/B {top_margin}/{bottom_margin}"
+                );
+            }
         }
     }
 
