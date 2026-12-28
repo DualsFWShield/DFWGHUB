@@ -12,6 +12,7 @@ mod log;
 mod profiles;
 mod sensors;
 mod theme;
+mod updates;
 mod widgets;
 
 use std::cell::RefCell;
@@ -34,17 +35,19 @@ use crate::model::{
     DEFAULT_PROFILE,
 };
 use crate::platform::{self, PlatformHandle};
+use crate::update::{self, UpdateStatus};
 
 use self::theme::{Palette, Typography as _};
 use self::widgets::{Tone, badge, callout, chip, control_button, icon, tone_colors};
 
-const TABS: [(Tab, &str, &str); 6] = [
+const TABS: [(Tab, &str, &str); 7] = [
     (Tab::Devices, "Périphériques", "mouse"),
     (Tab::Sensors, "Capteurs & molette", "gauge"),
     (Tab::Buttons, "Boutons & macros", "mouse-pointer-click"),
     (Tab::Lighting, "Éclairage", "palette"),
     (Tab::Profiles, "Profils & applications", "app-window"),
     (Tab::Log, "Journal", "scroll-text"),
+    (Tab::Updates, "Mises à jour", "download"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,7 @@ enum Tab {
     Lighting,
     Profiles,
     Log,
+    Updates,
 }
 
 /// Emplacement d'un curseur persistant : la clé identifie la source de vérité
@@ -73,6 +77,8 @@ enum SliderKind {
 
 /// Lance l'interface graphique : moteur (démo ou matériel) + hooks Windows.
 pub fn run(demo: bool) -> Result<(), String> {
+    // Après une mise à jour intégrée, efface l'ancien exécutable renommé.
+    crate::update::cleanup_leftover();
     let config = model::load_config();
     let engine = crate::engine::spawn(demo, config.clone());
     let platform_handle =
@@ -181,6 +187,9 @@ pub struct GHubApp {
     profile_rename_key: String,
     profile_edit_key: String,
     profile_app_edit: String,
+    // Onglet Mises à jour.
+    update_status: UpdateStatus,
+    update_repo_edit: String,
 }
 
 impl GHubApp {
@@ -209,6 +218,10 @@ impl GHubApp {
             }
         })
         .detach();
+        // Vérification automatique au démarrage si un dépôt est configuré
+        // (sans dépôt : simple passage à l'état « non configuré », sans réseau).
+        update::check_async(config.update_repo.as_deref());
+        let update_repo_edit = config.update_repo.clone().unwrap_or_default();
         Ok(Self {
             engine,
             _platform: platform_handle,
@@ -247,6 +260,8 @@ impl GHubApp {
             profile_rename_key: String::new(),
             profile_edit_key: String::new(),
             profile_app_edit: String::new(),
+            update_status: update::status(),
+            update_repo_edit,
         })
     }
 
@@ -291,6 +306,8 @@ impl GHubApp {
             profile_rename_key: String::new(),
             profile_edit_key: String::new(),
             profile_app_edit: String::new(),
+            update_status: update::status(),
+            update_repo_edit: String::new(),
         }
     }
 
@@ -454,6 +471,7 @@ impl GHubApp {
             "new_stage" => self.new_stage = value,
             "macro_new" => self.new_macro_name = value,
             "profile_new" => self.new_profile_name = value,
+            "update_repo" => self.update_repo_edit = value,
             "profile_rename" => self.profile_rename = value,
             "profile_app" => {
                 if self.profile_app_edit != value {
@@ -626,6 +644,7 @@ impl GHubApp {
             "new_stage" => self.add_stage(window, cx),
             "macro_new" => self.create_macro(window, cx),
             "profile_new" => self.create_profile(window, cx),
+            "update_repo" => self.save_update_repo(window, cx),
             "rgb_hex" => self.apply_rgb(window, cx),
             _ => {}
         }
@@ -882,6 +901,28 @@ impl GHubApp {
     /// Traite les actions demandées depuis l'icône de notification (menus
     /// Ouvrir / Pause des remappings / Quitter).
     fn poll_tray(&mut self, cx: &mut Context<Self>) {
+        // Batterie en direct sur l'icône de notification (pastille + pourcentage).
+        let battery = {
+            let shared = self.engine.snapshot_shared();
+            crate::tray::pick_battery(&shared.snapshots, self.device_idx)
+        };
+        match battery {
+            Some((percent, charging)) => crate::tray::set_battery(Some(percent), charging),
+            None => crate::tray::set_battery(None, false),
+        }
+
+        // Mise à jour intégrée : suit l'état du thread de vérification ou de
+        // téléchargement ; quand la nouvelle version est lancée, on quitte.
+        let status = update::status();
+        if status != self.update_status {
+            self.update_status = status;
+            if matches!(self.update_status, UpdateStatus::Restarting) {
+                crate::tray::begin_quit();
+                cx.quit();
+                return;
+            }
+        }
+
         while let Some(event) = crate::tray::next_event() {
             match event {
                 crate::tray::TrayEvent::Open => {
@@ -1460,6 +1501,21 @@ impl GHubApp {
                         }),
                 )
                 .child(*label)
+                .when(
+                    *tab == Tab::Updates
+                        && matches!(self.update_status, UpdateStatus::Available(_)),
+                    |this| {
+                        this.child(
+                            div()
+                                .ml_auto()
+                                .w(px(8.))
+                                .h(px(8.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(theme::accent()),
+                        )
+                    },
+                )
                 .on_click(cx.listener(move |this, _, _, cx| this.select_tab(*tab, cx)));
             nav = nav.child(item);
         }
@@ -1708,6 +1764,7 @@ impl Render for GHubApp {
             Tab::Lighting => self.lighting_view(&shared, window, cx).into_any_element(),
             Tab::Profiles => self.profiles_view(&shared, window, cx).into_any_element(),
             Tab::Log => self.log_view(&shared, cx).into_any_element(),
+            Tab::Updates => self.updates_view(window, cx).into_any_element(),
         };
 
         v_flex()

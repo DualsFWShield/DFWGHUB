@@ -27,6 +27,73 @@ fn push_event(event: TrayEvent) {
     }
 }
 
+/// Encode l'état batterie : -1 inconnu, sinon pourcentage (0-100) avec le bit
+/// 0x100 levé quand l'appareil est en charge.
+fn encode_battery(percent: Option<u8>, charging: bool) -> i32 {
+    match percent {
+        Some(percent) => i32::from(percent.min(100)) | if charging { 0x100 } else { 0 },
+        None => -1,
+    }
+}
+
+fn decode_battery(encoded: i32) -> Option<(u8, bool)> {
+    if encoded < 0 {
+        None
+    } else {
+        Some(((encoded & 0xFF) as u8, encoded & 0x100 != 0))
+    }
+}
+
+/// Couleur de la pastille : vert en charge, rouge jusqu'à 15 %, ambre jusqu'à
+/// 30 %, bleu au-delà.
+fn badge_color(percent: u8, charging: bool) -> [u8; 3] {
+    if charging {
+        [22, 163, 74]
+    } else if percent <= 15 {
+        [220, 38, 38]
+    } else if percent <= 30 {
+        [217, 119, 6]
+    } else {
+        [37, 99, 235]
+    }
+}
+
+/// Texte de l'info-bulle de l'icône de notification.
+fn battery_tooltip(encoded: i32, remap_enabled: bool) -> String {
+    let mut tip = String::from("DFWGHub");
+    if let Some((percent, charging)) = decode_battery(encoded) {
+        tip.push_str(&format!(" — batterie {percent} %"));
+        if charging {
+            tip.push_str(" (en charge)");
+        }
+    }
+    tip.push_str(if remap_enabled {
+        " — remappings actifs"
+    } else {
+        " — remappings en pause"
+    });
+    tip
+}
+
+/// Choisit la batterie à afficher sur l'icône : périphérique sélectionné
+/// d'abord, sinon premier périphérique qui expose un pourcentage.
+pub fn pick_battery(
+    snapshots: &[logi_hid::DeviceSnapshot],
+    preferred: usize,
+) -> Option<(u8, bool)> {
+    let battery_of = |snapshot: &logi_hid::DeviceSnapshot| {
+        snapshot.battery.as_ref().and_then(|battery| {
+            battery
+                .percentage
+                .map(|percent| (percent, battery.charging))
+        })
+    };
+    snapshots
+        .get(preferred)
+        .and_then(battery_of)
+        .or_else(|| snapshots.iter().find_map(battery_of))
+}
+
 /// Dépile le prochain événement demandé depuis l'icône de notification.
 pub fn next_event() -> Option<TrayEvent> {
     EVENTS.lock().ok().and_then(|mut queue| queue.pop_front())
@@ -66,31 +133,42 @@ pub fn begin_quit() {
 mod imp {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
+        CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+        DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+        DrawTextW, FW_BOLD, HGDIOBJ, OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor,
+        TRANSPARENT,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, IsIconic,
+        AppendMenuW, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IsIconic,
         LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
         SetMenuDefaultItem, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
         TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED, IDI_APPLICATION,
         LR_DEFAULTCOLOR,
     };
 
-    use super::{MAIN_HWND, REMAP_ENABLED, TRAY_HWND, TrayEvent, push_event};
+    use super::{
+        MAIN_HWND, REMAP_ENABLED, TRAY_HWND, TrayEvent, badge_color, battery_tooltip,
+        decode_battery, encode_battery, push_event,
+    };
 
     const TRAY_ICON_ID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -106,17 +184,208 @@ mod imp {
 
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+    /// Batterie encodée (voir `encode_battery`) ; -1 si inconnue.
+    static BATTERY: AtomicI32 = AtomicI32::new(-1);
+    /// Batterie effectivement dessinée sur l'icône dynamique courante.
+    static RENDERED: AtomicI32 = AtomicI32::new(-1);
+    /// Icône dynamique (pastille + pourcentage), possédée par le thread de notification.
+    static DYNAMIC_ICON: AtomicIsize = AtomicIsize::new(0);
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn tray_tip() -> &'static str {
-        if REMAP_ENABLED.load(Ordering::SeqCst) {
-            "DFWGHub — remappings actifs"
+    /// Couverture (0..1) d'un pixel par un carré arrondi (anticrénelage par
+    /// distance signée) : pastille lisse à toutes les tailles.
+    fn rounded_coverage(px: f32, py: f32, size: f32, radius: f32) -> f32 {
+        let half = size / 2.0;
+        let qx = (px - half).abs() - (half - radius);
+        let qy = (py - half).abs() - (half - radius);
+        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+        let inside = qx.max(qy).min(0.0);
+        let distance = outside + inside - radius;
+        (0.5 - distance).clamp(0.0, 1.0)
+    }
+
+    /// Bitmap 32 bits (BGRA, lignes de haut en bas) et pointeur vers ses pixels.
+    unsafe fn create_dib(size: i32) -> Option<(*mut core::ffi::c_void, *mut u8)> {
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let bitmap = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap as HGDIOBJ);
+            }
+            None
         } else {
-            "DFWGHub — remappings en pause"
+            Some((bitmap, bits as *mut u8))
         }
+    }
+
+    /// Pixels BGRA (lignes de haut en bas) d'une pastille arrondie colorée
+    /// portant `text` en chiffres blancs, pour un carré de `size` pixels.
+    pub(super) fn badge_pixels(text: &str, color: [u8; 3], size: i32) -> Option<Vec<u8>> {
+        unsafe {
+            let Some((text_bmp, text_bits)) = create_dib(size) else {
+                return None;
+            };
+            let mut pixels = vec![0u8; (size * size * 4) as usize];
+            // 1. Pastille : canal alpha calculé par pixel.
+            let radius = size as f32 * 0.24;
+            for y in 0..size {
+                for x in 0..size {
+                    let coverage =
+                        rounded_coverage(x as f32 + 0.5, y as f32 + 0.5, size as f32, radius);
+                    let offset = ((y * size + x) * 4) as usize;
+                    pixels[offset] = color[2];
+                    pixels[offset + 1] = color[1];
+                    pixels[offset + 2] = color[0];
+                    pixels[offset + 3] = (coverage * 255.0).round() as u8;
+                }
+            }
+
+            // 2. Texte : GDI dessine en blanc sur fond noir dans un bitmap à part
+            // (le canal alpha du bitmap de texte n'est pas fiable sous GDI).
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                DeleteObject(text_bmp as HGDIOBJ);
+                return None;
+            }
+            let previous_bmp = SelectObject(dc, text_bmp as HGDIOBJ);
+            let ratio = if text.len() >= 3 { 0.50 } else { 0.80 };
+            let height = -((size as f32 * ratio).round() as i32).max(6);
+            let face = wide("Segoe UI");
+            let font = CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                FW_BOLD as i32,
+                0,
+                0,
+                0,
+                u32::from(DEFAULT_CHARSET),
+                u32::from(OUT_TT_PRECIS),
+                u32::from(CLIP_DEFAULT_PRECIS),
+                u32::from(ANTIALIASED_QUALITY),
+                0,
+                face.as_ptr(),
+            );
+            let previous_font = if font.is_null() {
+                null_mut()
+            } else {
+                SelectObject(dc, font as HGDIOBJ)
+            };
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, 0x00FF_FFFF); // RGB(255, 255, 255)
+            let mut rect = RECT { left: 0, top: 0, right: size, bottom: size };
+            let units: Vec<u16> = text.encode_utf16().collect();
+            DrawTextW(
+                dc,
+                units.as_ptr(),
+                units.len() as i32,
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
+            );
+            SelectObject(dc, previous_font);
+            SelectObject(dc, previous_bmp);
+            DeleteDC(dc);
+            if !font.is_null() {
+                DeleteObject(font as HGDIOBJ);
+            }
+
+            // 3. Composition « texte blanc par-dessus la pastille » (source-over).
+            for index in 0..(size * size) as usize {
+                let offset = index * 4;
+                let r = *text_bits.add(offset) as f32;
+                let g = *text_bits.add(offset + 1) as f32;
+                let b = *text_bits.add(offset + 2) as f32;
+                let t = r.max(g).max(b) / 255.0;
+                if t <= 0.0 {
+                    continue;
+                }
+                let a = pixels[offset + 3] as f32 / 255.0;
+                let out_a = t + a * (1.0 - t);
+                if out_a <= 0.0 {
+                    continue;
+                }
+                for channel in 0..3 {
+                    let base = pixels[offset + channel] as f32;
+                    let mixed = ((255.0 * t + base * a * (1.0 - t)) / out_a).clamp(0.0, 255.0);
+                    pixels[offset + channel] = mixed.round() as u8;
+                }
+                pixels[offset + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            DeleteObject(text_bmp as HGDIOBJ);
+            Some(pixels)
+        }
+    }
+
+    /// Dessine une pastille arrondie colorée portant le pourcentage en chiffres
+    /// blancs, à la taille d'icône de la zone de notification (16 à 64 px).
+    pub(super) fn render_badge_icon(text: &str, color: [u8; 3]) -> Option<HICON> {
+        unsafe {
+            let size = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
+            let pixels = badge_pixels(text, color, size)?;
+            let (badge_bmp, badge_bits) = create_dib(size)?;
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), badge_bits, pixels.len());
+
+            // Icône : bitmap couleur + masque AND vide (le canal alpha suffit).
+            let mask = CreateBitmap(size, size, 1, 1, null());
+            if mask.is_null() {
+                DeleteObject(badge_bmp as HGDIOBJ);
+                return None;
+            }
+            let icon_info = ICONINFO {
+                fIcon: 1,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask,
+                hbmColor: badge_bmp,
+            };
+            let icon = CreateIconIndirect(&icon_info);
+            DeleteObject(mask as HGDIOBJ);
+            DeleteObject(badge_bmp as HGDIOBJ);
+            if icon.is_null() {
+                None
+            } else {
+                Some(icon)
+            }
+        }
+    }
+    /// Icône à afficher maintenant : pastille de batterie si un pourcentage est
+    /// connu, sinon l'icône de base. Le thread de notification est le seul à
+    /// créer et détruire l'icône dynamique.
+    fn current_icon() -> HICON {
+        let battery = BATTERY.load(Ordering::SeqCst);
+        if battery == RENDERED.load(Ordering::SeqCst) {
+            let dynamic = DYNAMIC_ICON.load(Ordering::SeqCst);
+            return if dynamic != 0 { dynamic as HICON } else { tray_icon() };
+        }
+        let previous = DYNAMIC_ICON.swap(0, Ordering::SeqCst) as HICON;
+        let mut icon: HICON = null_mut();
+        if let Some((percent, charging)) = decode_battery(battery) {
+            icon = render_badge_icon(&percent.to_string(), badge_color(percent, charging))
+                .unwrap_or(null_mut());
+        }
+        if !previous.is_null() {
+            unsafe {
+                DestroyIcon(previous);
+            }
+        }
+        if icon.is_null() {
+            RENDERED.store(-1, Ordering::SeqCst);
+            return tray_icon();
+        }
+        DYNAMIC_ICON.store(icon as isize, Ordering::SeqCst);
+        RENDERED.store(battery, Ordering::SeqCst);
+        icon
     }
 
     /// Icône de l'application (créée une seule fois, partagée par le thread).
@@ -153,8 +422,11 @@ mod imp {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY_CALLBACK;
         data.hIcon = icon;
-        let tip = tray_tip().encode_utf16();
-        for (slot, unit) in data.szTip.iter_mut().take(127).zip(tip) {
+        let text = battery_tooltip(
+            BATTERY.load(Ordering::SeqCst),
+            REMAP_ENABLED.load(Ordering::SeqCst),
+        );
+        for (slot, unit) in data.szTip.iter_mut().take(127).zip(text.encode_utf16()) {
             *slot = unit;
         }
         data
@@ -162,14 +434,14 @@ mod imp {
 
     fn add_icon(hwnd: HWND) -> bool {
         unsafe {
-            let data = notify_data(hwnd, tray_icon());
+            let data = notify_data(hwnd, current_icon());
             Shell_NotifyIconW(NIM_ADD, &data) != 0
         }
     }
 
     fn update_icon(hwnd: HWND) {
         unsafe {
-            let data = notify_data(hwnd, tray_icon());
+            let data = notify_data(hwnd, current_icon());
             if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
                 // L'icône a pu disparaître (redémarrage de l'explorateur) : on la recrée.
                 Shell_NotifyIconW(NIM_ADD, &data);
@@ -376,6 +648,21 @@ mod imp {
         }
     }
 
+    /// Met à jour la batterie affichée sur l'icône (pastille + pourcentage) et
+    /// dans l'info-bulle. Sans effet si l'état n'a pas changé.
+    pub fn set_battery(percent: Option<u8>, charging: bool) {
+        let encoded = encode_battery(percent, charging);
+        if BATTERY.swap(encoded, Ordering::SeqCst) == encoded {
+            return;
+        }
+        let hwnd = TRAY_HWND.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_TRAY_UPDATE, 0, 0);
+            }
+        }
+    }
+
     /// Extrait le HWND natif de la fenêtre GPUI.
     pub fn hwnd_of(window: &Window) -> isize {
         // Attention : Window possède aussi une méthode inhérente window_handle()
@@ -435,6 +722,8 @@ mod imp {
 
     pub fn set_state(_remapping_enabled: bool) {}
 
+    pub fn set_battery(_percent: Option<u8>, _charging: bool) {}
+
     pub fn hwnd_of(_window: &Window) -> isize {
         0
     }
@@ -448,7 +737,7 @@ mod imp {
     }
 }
 
-pub use imp::{hide_main_window, hwnd_of, set_state, show_main_window, start};
+pub use imp::{hide_main_window, hwnd_of, set_battery, set_state, show_main_window, start};
 
 #[cfg(test)]
 mod tests {
@@ -459,5 +748,120 @@ mod tests {
         // Sans icône active (cas des tests), la fermeture doit quitter normalement.
         assert!(!is_active());
         assert!(handle_close_request());
+    }
+
+    #[test]
+    fn battery_encoding_round_trips() {
+        assert_eq!(decode_battery(encode_battery(None, false)), None);
+        assert_eq!(decode_battery(encode_battery(None, true)), None);
+        assert_eq!(decode_battery(encode_battery(Some(44), false)), Some((44, false)));
+        assert_eq!(decode_battery(encode_battery(Some(44), true)), Some((44, true)));
+        assert_eq!(decode_battery(encode_battery(Some(100), true)), Some((100, true)));
+        assert_eq!(decode_battery(encode_battery(Some(250), false)), Some((100, false)));
+        // Le bit « en charge » ne déborde jamais sur le pourcentage.
+        assert_ne!(encode_battery(Some(44), false), encode_battery(Some(44), true));
+    }
+
+    #[test]
+    fn badge_colors_follow_battery_level() {
+        assert_eq!(badge_color(80, false), [37, 99, 235]);
+        assert_eq!(badge_color(44, true), [22, 163, 74], "en charge : vert");
+        assert_eq!(badge_color(30, false), [217, 119, 6]);
+        assert_eq!(badge_color(16, false), [217, 119, 6]);
+        assert_eq!(badge_color(15, false), [220, 38, 38]);
+        assert_eq!(badge_color(5, true), [22, 163, 74]);
+    }
+
+    #[test]
+    fn tooltip_shows_battery_and_remap_state() {
+        assert_eq!(
+            battery_tooltip(-1, true),
+            "DFWGHub — remappings actifs"
+        );
+        assert_eq!(
+            battery_tooltip(encode_battery(Some(44), false), false),
+            "DFWGHub — batterie 44 % — remappings en pause"
+        );
+        assert_eq!(
+            battery_tooltip(encode_battery(Some(7), true), true),
+            "DFWGHub — batterie 7 % (en charge) — remappings actifs"
+        );
+    }
+
+    #[test]
+    fn pick_battery_prefers_selected_device_then_first_available() {
+        let mut with_battery = logi_hid::mock::simulated_device().snapshot();
+        assert_eq!(pick_battery(&[], 0), None);
+        assert_eq!(pick_battery(std::slice::from_ref(&with_battery), 0), Some((76, false)));
+        assert_eq!(pick_battery(std::slice::from_ref(&with_battery), 3), Some((76, false)));
+        let mut without = with_battery.clone();
+        without.battery = None;
+        with_battery.battery.as_mut().unwrap().percentage = Some(55);
+        with_battery.battery.as_mut().unwrap().charging = true;
+        // Le périphérique préféré sans batterie cède la place au suivant.
+        assert_eq!(
+            pick_battery(&[without.clone(), with_battery.clone()], 0),
+            Some((55, true))
+        );
+        // Le périphérique préféré avec batterie est prioritaire.
+        assert_eq!(
+            pick_battery(&[with_battery, without], 0),
+            Some((55, true))
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn badge_pixels_have_rounded_corners_and_white_digits() {
+        let color = badge_color(44, false);
+        for text in ["7", "44", "100"] {
+            let size = 32;
+            let pixels = imp::badge_pixels(text, color, size).expect("pixels dessinés");
+            assert_eq!(pixels.len(), (size * size * 4) as usize);
+            // Coins transparents : la pastille est bien arrondie.
+            assert_eq!(pixels[3], 0, "coin haut gauche transparent");
+            let corner = ((size - 1) * size + (size - 1)) as usize * 4;
+            assert_eq!(pixels[corner + 3], 0, "coin bas droit transparent");
+            // Centre opaque.
+            let center = ((size / 2) * size + size / 2) as usize * 4;
+            assert!(pixels[center + 3] > 200, "centre opaque");
+            // Les chiffres blancs éclaircissent fortement des pixels (rouge et
+            // vert élevés, alors que la pastille bleue est sombre en rouge).
+            let bright_white = (0..(size * size) as usize)
+                .filter(|index| {
+                    let offset = index * 4;
+                    pixels[offset + 2] > 170 && pixels[offset + 1] > 170 && pixels[offset + 3] > 200
+                })
+                .count();
+            assert!(bright_white > 8, "texte blanc visible pour « {text} » ({bright_white} px)");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "outil de contrôle visuel : écrit des aperçus bruts dans %TEMP%\\opencode\\tray-preview"]
+    fn dump_badge_previews() {
+        let dir = std::env::temp_dir().join("opencode").join("tray-preview");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (label, percent, charging) in [("44", 44u8, false), ("7", 7, false), ("25", 25, false), ("100", 100, true)] {
+            for size in [16i32, 24, 32] {
+                let pixels = imp::badge_pixels(label, badge_color(percent, charging), size).unwrap();
+                std::fs::write(dir.join(format!("badge-{label}-{size}.bgra")), &pixels).unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn badge_icon_is_rendered_for_every_digit_count() {
+        // Garde-fou de rendu réel (GDI) : une icône non nulle pour 1, 2 et 3 chiffres.
+        for text in ["7", "44", "100"] {
+            let icon = imp::render_badge_icon(text, badge_color(44, false))
+                .expect("icône de batterie dessinée");
+            assert!(!icon.is_null());
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
+            }
+        }
     }
 }

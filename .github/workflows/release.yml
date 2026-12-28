@@ -47,6 +47,10 @@ jobs:
           Write-Host "Version $version, identifiant de build $suffix"
 
       - name: Compiler (release)
+        env:
+          # Identifiant de build intégré au binaire (comparé aux étiquettes de
+          # release par la mise à jour intégrée) : « 0.1.0-build.12 ».
+          DFWGHUB_BUILD_ID: ${{ steps.version.outputs.suffix }}
         run: cargo build --release --locked -p dfwghub
 
       - name: Préparer l'exécutable portable

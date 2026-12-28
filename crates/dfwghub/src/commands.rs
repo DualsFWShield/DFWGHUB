@@ -210,18 +210,21 @@ pub enum MacroCmd {
 }
 
 pub fn main_entry() -> i32 {
+    // `--version` et `--help` sont traités par clap : ils ont besoin de la console.
+    let has_parent_console = attach_parent_console();
     let cli = Cli::parse();
     match cli.command {
-        None | Some(Commands::Gui) => {
-            hide_own_console();
-            match crate::gui::run(cli.demo) {
-                Ok(()) => 0,
-                Err(err) => {
-                    eprintln!("DFWGHub : {err}");
-                    1
+        None | Some(Commands::Gui) => match crate::gui::run(cli.demo) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("DFWGHub : {err}");
+                // Lancé depuis l'Explorateur (sans console), l'erreur serait invisible.
+                if !has_parent_console {
+                    show_error_box(&format!("DFWGHub n'a pas pu démarrer :\n\n{err}"));
                 }
+                1
             }
-        }
+        },
         Some(command) => {
             if let Err(err) = dispatch(cli.demo, cli.device, command) {
                 eprintln!("erreur : {err}");
@@ -233,27 +236,51 @@ pub fn main_entry() -> i32 {
     }
 }
 
-/// Masque la console Windows quand la GUI est lancée depuis l'Explorateur
-/// (console propre au processus). Depuis un terminal, on la laisse ouverte.
+/// DFWGHub est compilé en sous-système graphique (pas de console propre).
+/// Lancé depuis un terminal (cmd, PowerShell, Windows Terminal), on se rattache
+/// à sa console pour que `println!` / `eprintln!` y écrivent normalement.
+/// Lancé depuis l'Explorateur, il n'y a rien à rattacher.
 #[cfg(windows)]
-fn hide_own_console() {
-    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+fn attach_parent_console() -> bool {
+    use windows_sys::Win32::System::Console::{AttachConsole, GetConsoleWindow, ATTACH_PARENT_PROCESS};
+    if std::env::args_os().len() <= 1 {
+        return false;
+    }
     unsafe {
-        let hwnd = GetConsoleWindow();
-        if hwnd.is_null() {
-            return;
-        }
-        let mut pids = [0u32; 4];
-        let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
-        if count == 1 {
-            ShowWindow(hwnd, SW_HIDE);
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            true
+        } else {
+            !GetConsoleWindow().is_null()
         }
     }
 }
 
 #[cfg(not(windows))]
-fn hide_own_console() {}
+fn attach_parent_console() -> bool {
+    true
+}
+
+/// Boîte d'erreur Windows (l'interface n'a pas pu démarrer et aucune console
+/// n'est disponible pour afficher le message).
+#[cfg(windows)]
+fn show_error_box(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "DFWGHub".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_box(message: &str) {
+    eprintln!("DFWGHub : {message}");
+}
 
 fn dispatch(demo: bool, index: usize, command: Commands) -> Result<(), String> {
     match command {

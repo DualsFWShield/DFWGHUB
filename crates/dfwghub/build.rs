@@ -2,6 +2,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/dfwghub.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DFWGHUB_BUILD_ID");
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }

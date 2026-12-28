@@ -233,6 +233,9 @@ pub struct Config {
     pub macros: Vec<MacroDef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub devices: BTreeMap<String, DeviceSettings>,
+    /// Dépôt GitHub (« propriétaire/dépôt ») utilisé par la mise à jour intégrée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_repo: Option<String>,
 }
 
 impl Default for Config {
@@ -244,6 +247,7 @@ impl Default for Config {
             profiles: default_profiles(),
             macros: Vec::new(),
             devices: BTreeMap::new(),
+            update_repo: None,
         }
     }
 }
@@ -274,6 +278,11 @@ impl Config {
         }
         // Les macros sans identifiant sont inutilisables : on les retire.
         self.macros.retain(|m| !m.id.trim().is_empty());
+        // Dépôt de mise à jour : « propriétaire/dépôt » uniquement.
+        self.update_repo = self
+            .update_repo
+            .as_deref()
+            .and_then(crate::update::normalize_repo);
     }
 
     pub fn profile(&self, name: &str) -> Option<&Profile> {

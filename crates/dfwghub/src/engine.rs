@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use logi_hid::DeviceSnapshot;
+use logi_hid::{BatteryInfo, DeviceSnapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::devops::{discover_devices, ManagedDevice};
@@ -13,6 +13,8 @@ use crate::platform::{self, MouseButton};
 use crate::slots;
 
 const MAX_LOGS: usize = 400;
+/// Intervalle de relecture de la batterie (l'icône de notification est mise à jour en direct).
+const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
@@ -316,7 +318,12 @@ impl Worker {
     fn run(&mut self, rx: Receiver<Command>) {
         self.sync_routing();
         self.rescan();
+        let mut next_battery_poll = Instant::now() + BATTERY_POLL_INTERVAL;
         'commands: loop {
+            if Instant::now() >= next_battery_poll {
+                next_battery_poll = Instant::now() + BATTERY_POLL_INTERVAL;
+                self.refresh_batteries();
+            }
             if self.remap.is_some() {
                 // Remap universel actif : on traite les commandes sans bloquer
                 // puis on sonde l'espion de boutons (G9/G8/G7 arrivent par le
@@ -410,6 +417,29 @@ impl Worker {
             self.log(LogLevel::Ok, format!("{count} périphérique(s) HID++ 2.0 prêt(s)."));
         }
         self.sync_remap();
+    }
+
+    /// Relit la batterie de chaque périphérique. Les erreurs sont ignorées :
+    /// une souris en veille profond ne répond pas et l'on conserve alors la
+    /// dernière valeur connue.
+    fn refresh_batteries(&mut self) {
+        let mut fresh: Vec<(usize, BatteryInfo)> = Vec::new();
+        for (index, dev) in self.devices.iter_mut().enumerate() {
+            if let Ok(Some(info)) = dev.ops.battery() {
+                fresh.push((index, info));
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let mut shared = self.shared.lock().unwrap();
+        for (index, info) in fresh {
+            if let Some(snapshot) = shared.snapshots.get_mut(index) {
+                if snapshot.battery.as_ref() != Some(&info) {
+                    snapshot.battery = Some(info);
+                }
+            }
+        }
     }
 
     fn handle(&mut self, command: Command) {
