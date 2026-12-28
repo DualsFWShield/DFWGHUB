@@ -1,0 +1,14 @@
+[package]
+name = "logi-hid"
+description = "Safe, dependency-light Rust implementation of the Logitech HID++ 2.0 protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hidapi = "2.6"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]

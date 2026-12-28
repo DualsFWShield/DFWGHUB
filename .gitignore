@@ -1,0 +1,12 @@
+# Build
+/target/
+/dist/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Sorties d'analyse REA : le bundle de preuves (78 Mo) reste local
+research/ghub-app-evidence.json

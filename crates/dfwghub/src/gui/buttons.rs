@@ -1,0 +1,1493 @@
+//! Onglet « Boutons & macros » : remap visuel des boutons (schéma de la
+//! souris, points chauds et cartes d'action) puis éditeur de macros.
+//!
+//! La disposition s'inspire des vues « Boutons » d'OpenLogi et de G HUB : les
+//! visuels officiels du G502 X PLUS (vue de dessus et vue de profil) au
+//! centre, des points cliquables sur chacun des 11 boutons physiques et des
+//! cartes d'action autour, le panneau de droite permettant de changer
+//! l'action du bouton sélectionné.
+//!
+//! Le remap universel (mode hôte + mappage 0x8110 + espion de boutons, avec
+//! le hook souris pour le clic molette / X1 / X2) rend les 11 boutons
+//! modifiables. Sur un périphérique sans espion, seuls les canaux historiques
+//! du hook (0x0052, 0x0053, 0x0056) restent modifiables ; les autres
+//! affichent alors leur action native (firmware uniquement).
+
+use std::sync::{Arc, OnceLock};
+
+use gpui::{
+    AnyElement, Context, Div, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, img,
+    px,
+};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use logi_hid::DeviceSnapshot;
+
+use super::theme::{self, Palette, Typography as _};
+use super::widgets::{
+    MONO, Tone, badge, callout, chip, control_button, control_input, divider, icon, muted, panel,
+    toggle,
+};
+use super::{BINDING_KINDS, GHubApp, STEP_KINDS, binding_kind, step_kind};
+use crate::engine::SharedState;
+use crate::model::{self, Binding, DEFAULT_PROFILE, MacroStep, Profile};
+use crate::platform;
+
+/// Dimensions logiques de la scène « souris » (en px).
+const STAGE_W: f32 = 540.;
+const STAGE_H: f32 = 468.;
+
+/// Côté de la scène où est posée la carte d'action d'un contrôle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalloutSide {
+    Left,
+    Right,
+}
+
+/// Vue du schéma sur laquelle se trouve le point chaud du contrôle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlView {
+    /// Vue de dessus : boutons principaux, molette, inclinaisons, G7/G8/G9.
+    Top,
+    /// Vue de profil : palettes latérales G4/G5 et pavé G du repose-pouce.
+    Side,
+}
+
+/// Emplacement d'un contrôle sur le schéma de souris.
+#[derive(Clone, Copy)]
+struct ControlSlot {
+    cid: u16,
+    name: &'static str,
+    /// Action native complète (affichée dans le panneau de détail).
+    native: &'static str,
+    /// Centre du point chaud (px logiques) : scène « dessus » ou scène
+    /// « profil » selon `view`.
+    hotspot: (f32, f32),
+    view: ControlView,
+    side: CalloutSide,
+    /// Bord supérieur de la carte d'action dans la scène de dessus (px logiques).
+    card_top: f32,
+}
+
+/// Les 11 boutons physiques du G502 X PLUS, répartis sur deux vues (dessus et
+/// profil) comme dans G HUB, dans l'ordre des emplacements 1 à 11 de la table
+/// canonique `crate::slots` : tous remappables quand le remap universel est actif.
+const CONTROL_SLOTS: [ControlSlot; 11] = [
+    // ---------- Vue de dessus, colonne de gauche ----------
+    ControlSlot {
+        cid: 0x0050,
+        name: "Clic gauche",
+        native: "Clic gauche (bouton principal)",
+        hotspot: (222., 92.),
+        view: ControlView::Top,
+        side: CalloutSide::Left,
+        card_top: 52.,
+    },
+    ControlSlot {
+        cid: 0x00C5,
+        name: "G8",
+        native: "Palier DPI suivant (bouton G8, en haut près du clic gauche)",
+        hotspot: (186., 100.),
+        view: ControlView::Top,
+        side: CalloutSide::Left,
+        card_top: 140.,
+    },
+    ControlSlot {
+        cid: 0x00C6,
+        name: "G7",
+        native: "Palier DPI précédent (bouton G7, sous le bouton G8)",
+        hotspot: (183., 130.),
+        view: ControlView::Top,
+        side: CalloutSide::Left,
+        card_top: 228.,
+    },
+    ControlSlot {
+        cid: 0x005B,
+        name: "Inclinaison gauche",
+        native: "Inclinaison de la molette vers la gauche (défilement horizontal)",
+        hotspot: (258., 123.),
+        view: ControlView::Top,
+        side: CalloutSide::Left,
+        card_top: 316.,
+    },
+    // ---------- Vue de dessus, colonne de droite ----------
+    ControlSlot {
+        cid: 0x0051,
+        name: "Clic droit",
+        native: "Clic droit (bouton secondaire)",
+        hotspot: (325., 100.),
+        view: ControlView::Top,
+        side: CalloutSide::Right,
+        card_top: 52.,
+    },
+    ControlSlot {
+        cid: 0x0052,
+        name: "Clic molette",
+        native: "Clic central (appui sur la molette)",
+        hotspot: (284., 123.),
+        view: ControlView::Top,
+        side: CalloutSide::Right,
+        card_top: 140.,
+    },
+    ControlSlot {
+        cid: 0x005D,
+        name: "Inclinaison droite",
+        native: "Inclinaison de la molette vers la droite (défilement horizontal)",
+        hotspot: (310., 123.),
+        view: ControlView::Top,
+        side: CalloutSide::Right,
+        card_top: 228.,
+    },
+    ControlSlot {
+        cid: 0x00C4,
+        name: "G9",
+        native: "Profil suivant (bouton G9, sous la molette)",
+        hotspot: (291., 220.),
+        view: ControlView::Top,
+        side: CalloutSide::Right,
+        card_top: 316.,
+    },
+    // ---------- Vue de profil ----------
+    ControlSlot {
+        cid: 0x0056,
+        name: "Palette avant (G5)",
+        native: "Bouton avancer (X2) — palette latérale avant",
+        hotspot: (264., 127.),
+        view: ControlView::Side,
+        side: CalloutSide::Left,
+        card_top: 0.,
+    },
+    ControlSlot {
+        cid: 0x0053,
+        name: "Palette arrière (G4)",
+        native: "Bouton retour (X1) — palette latérale arrière",
+        hotspot: (334., 120.),
+        view: ControlView::Side,
+        side: CalloutSide::Left,
+        card_top: 0.,
+    },
+    ControlSlot {
+        cid: 0x00C3,
+        name: "Pavé G",
+        native: "Bouton du repose-pouce (maintien DPI Shift par défaut)",
+        hotspot: (208., 172.),
+        view: ControlView::Side,
+        side: CalloutSide::Left,
+        card_top: 0.,
+    },
+];
+
+/// Dimensions logiques de la scène « vue de profil » (en px).
+const SIDE_W: f32 = 540.;
+const SIDE_H: f32 = 252.;
+/// Emplacement du visuel de profil dans sa scène (px logiques). Le visuel
+/// recadré (700×302, fond transparent) est affiché à 500×216.
+const SIDE_IMG_X: f32 = 20.;
+const SIDE_IMG_Y: f32 = 28.;
+const SIDE_IMG_W: f32 = 500.;
+const SIDE_IMG_H: f32 = 216.;
+
+/// Visuel officiel du G502 X PLUS, vue de profil (image fournie dans les
+/// assets, recadrée sur la souris et embarquée dans l'exécutable).
+const MOUSE_SIDE_PNG: &[u8] = include_bytes!("../../assets/g502x_plus_side.png");
+
+/// Image GPUI du visuel de profil, décodée une seule fois puis réutilisée.
+fn mouse_side_image() -> Arc<Image> {
+    static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                MOUSE_SIDE_PNG.to_vec(),
+            ))
+        })
+        .clone()
+}
+
+/// Emplacement du visuel de la souris dans la scène (px logiques).
+/// Le visuel officiel du G502 X PLUS (602×1000, fond transparent) est centré
+/// entre les deux colonnes de cartes ; les points chauds sont exprimés dans
+/// le repère de ce visuel puis convertis par `slot`.
+const MOUSE_W: f32 = 258.;
+const MOUSE_H: f32 = 428.;
+const MOUSE_X: f32 = (STAGE_W - MOUSE_W) / 2.;
+const MOUSE_Y: f32 = (STAGE_H - MOUSE_H) / 2.;
+
+/// Visuel officiel du G502 X PLUS (page produit Logitech G), recadré sur la
+/// souris et embarqué dans l'exécutable.
+const MOUSE_IMAGE_PNG: &[u8] = include_bytes!("../../assets/g502x_plus.png");
+
+/// Image GPUI du visuel de la souris, décodée une seule fois puis réutilisée.
+fn mouse_image() -> Arc<Image> {
+    static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                MOUSE_IMAGE_PNG.to_vec(),
+            ))
+        })
+        .clone()
+}
+
+/// Vrai si le bouton est réellement remappable dans l'état courant : remap
+/// universel actif (les 11 emplacements) ou, à défaut, canaux historiques du
+/// hook souris (clic molette, X1, X2).
+fn slot_is_remappable(cid: u16, remap_active: bool) -> bool {
+    remap_active || platform::is_hook_control(cid)
+}
+
+/// Carte d'action d'un bouton (nom + liaison configurée), cliquable pour
+/// sélectionner le bouton.
+fn slot_card(
+    slot: ControlSlot,
+    profile: &Profile,
+    selected_cid: u16,
+    remap_active: bool,
+    pal: Palette,
+    cx: &mut Context<GHubApp>,
+) -> Stateful<Div> {
+    let cid = slot.cid;
+    let remappable = slot_is_remappable(cid, remap_active);
+    let selected = cid == selected_cid;
+    let binding = profile
+        .buttons
+        .get(&cid)
+        .cloned()
+        .unwrap_or(Binding::Passthrough);
+    let summary = if remappable {
+        match &binding {
+            Binding::Passthrough => "Action native".to_string(),
+            Binding::Macro { macro_id } if macro_id.is_empty() => "Macro (aucune)".to_string(),
+            Binding::Macro { macro_id } => format!("Macro : {macro_id}"),
+            other => model::binding_label(other),
+        }
+    } else {
+        "Firmware uniquement".to_string()
+    };
+    let accent = theme::accent();
+    let dot_color = if remappable { accent } else { pal.text_muted };
+    let hover_bg = if selected {
+        theme::accent_tint_hover()
+    } else {
+        pal.control_hover
+    };
+    div()
+        .id(("callout", cid as usize))
+        .w(px(150.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(pal.control_radius)
+        .border_1()
+        .border_color(if selected { accent } else { pal.border })
+        .bg(if selected {
+            theme::accent_tint()
+        } else {
+            pal.panel
+        })
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(cx.listener(move |this, _, _, cx| this.select_control(cid, cx)))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_caption()
+                        .text_color(pal.text_muted)
+                        .child(slot.name),
+                )
+                .child(
+                    icon("chevron-right")
+                        .size_3()
+                        .flex_shrink_0()
+                        .text_color(pal.text_muted),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_body()
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(pal.text_primary)
+                .child(summary),
+        )
+}
+
+/// Point chaud cliquable d'un bouton sur l'un des visuels.
+fn hotspot_pin(
+    slot: ControlSlot,
+    remap_active: bool,
+    pal: Palette,
+    cx: &mut Context<GHubApp>,
+) -> Stateful<Div> {
+    let cid = slot.cid;
+    let remappable = slot_is_remappable(cid, remap_active);
+    let (hx, hy) = slot.hotspot;
+    let accent = theme::accent();
+    let dot_style = if remappable {
+        div()
+            .bg(accent)
+            .border_color(gpui::Hsla::white().opacity(0.85))
+            .child(div().size(px(7.)).rounded_full().bg(gpui::Hsla::white()))
+    } else {
+        div()
+            .bg(pal.panel)
+            .border_color(pal.text_muted.opacity(0.65))
+            .child(div().size(px(7.)).rounded_full().bg(pal.text_muted))
+    };
+    dot_style
+        .id(("hotspot", cid as usize))
+        .absolute()
+        .left(px(hx - 11.))
+        .top(px(hy - 11.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .rounded_full()
+        .border_2()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| this.select_control(cid, cx)))
+}
+
+/// Halo autour du point chaud du bouton sélectionné.
+fn selection_halo(slot: ControlSlot) -> Div {
+    let (sx, sy) = slot.hotspot;
+    let accent = theme::accent();
+    div()
+        .absolute()
+        .left(px(sx - 19.))
+        .top(px(sy - 19.))
+        .size(px(38.))
+        .rounded_full()
+        .bg(accent.opacity(0.20))
+        .border_1()
+        .border_color(accent.opacity(0.55))
+}
+
+impl GHubApp {
+    pub(super) fn buttons_view(
+        &mut self,
+        shared: &SharedState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(snap) = self.current_snapshot(shared) else {
+            return self.no_device_view(shared, cx).into_any_element();
+        };
+        let pal = theme::palette(cx);
+
+        if self.config.profile(&self.profile_name).is_none() {
+            self.profile_name = self
+                .config
+                .profiles
+                .first()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
+        }
+        let profile_names: Vec<String> = self
+            .config
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let current_profile = self
+            .config
+            .profile(&self.profile_name)
+            .cloned()
+            .unwrap_or_else(Profile::default_profile);
+        let macro_choices: Vec<(String, String)> = self
+            .config
+            .macros
+            .iter()
+            .map(|m| (m.id.clone(), m.display_name().to_string()))
+            .collect();
+
+        // ---------- En-tête : titre + sous-onglets (Boutons | Macros) ----------
+        let mut section_tabs = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.panel);
+        for (index, label) in ["Boutons", "Macros"].iter().enumerate() {
+            let selected = self.buttons_section == index;
+            let hover = if selected {
+                theme::accent_tint_hover()
+            } else {
+                pal.control_hover
+            };
+            section_tabs = section_tabs.child(
+                div()
+                    .id(("buttons-section", index))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(26.))
+                    .px(px(14.))
+                    .rounded(pal.control_radius)
+                    .bg(if selected {
+                        theme::accent_tint()
+                    } else {
+                        pal.panel
+                    })
+                    .text_body()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.buttons_section != index {
+                            this.buttons_section = index;
+                            cx.notify();
+                        }
+                    }))
+                    .child(*label),
+            );
+        }
+        let header = h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(self.view_title("Boutons & macros", pal))
+            .child(section_tabs);
+
+        // ---------- Bandeau commun : remappings + profil édité ----------
+        let common = self.buttons_common_panel(shared, &profile_names, pal, cx);
+
+        // ---------- Contenu du sous-onglet ----------
+        let section: AnyElement = if self.buttons_section == 0 {
+            self.buttons_remap_section(
+                shared,
+                &snap,
+                &current_profile,
+                &macro_choices,
+                pal,
+                window,
+                cx,
+            )
+        } else {
+            self.buttons_macros_section(pal, window, cx)
+        };
+
+        let content = v_flex().w_full().gap_3().child(common).child(section);
+
+        v_flex()
+            .size_full()
+            .gap_3()
+            .child(header)
+            .child(Self::scroll_area("scroll-buttons", content))
+            .into_any_element()
+    }
+
+    /// Bandeau « Remappings (hook souris Windows) » : interrupteur, état du
+    /// hook et sélecteur du profil dont on édite les boutons.
+    fn buttons_common_panel(
+        &mut self,
+        shared: &SharedState,
+        profile_names: &[String],
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let routing_toggle = toggle("routing-enabled", self.config.routing_enabled)
+            .accessibility_label("Activer les remappings de boutons définis dans le profil actif")
+            .tooltip("Active le remap universel (mode hôte + espion 0x8110 + hook souris) : les 11 boutons de la souris sont pilotés par DFWGHub. Nécessite que DFWGHub reste lancé ; fermer la fenêtre le laisse dans la zone de notification.")
+            .on_click(Self::on_switch(cx, |this, checked, _window, cx| {
+                this.set_routing_enabled(checked, cx)
+            }));
+        let hook_status = if let Some(err) = &shared.hooks_error {
+            badge(cx, format!("Hook souris indisponible : {err}"), Tone::Danger)
+        } else if shared.hooks_active {
+            badge(cx, "Hook souris actif", Tone::Success)
+        } else {
+            badge(cx, "Hook souris en cours de démarrage…", Tone::Warning)
+        };
+
+        let mut profile_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_body()
+                    .text_color(pal.text_muted)
+                    .child("Profil édité :"),
+            );
+        for (index, name) in profile_names.iter().enumerate() {
+            let selected = *name == self.profile_name;
+            let name_owned = name.clone();
+            profile_row = profile_row.child(
+                chip(("buttons-profile", index), name.clone(), selected, pal).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_profile_for_edit(name_owned.clone(), cx)
+                    }),
+                ),
+            );
+        }
+        if shared.active_profile == self.profile_name {
+            profile_row = profile_row.child(badge(cx, "PROFIL ACTIF", Tone::Success));
+        } else {
+            let profile_for_apply = self.profile_name.clone();
+            profile_row = profile_row
+                .child(
+                    control_button("buttons-make-active")
+                        .outline()
+                        .label("Rendre actif")
+                        .tooltip("Change le profil actif et applique ses réglages matériels")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_profile(profile_for_apply.clone(), cx)
+                        })),
+                )
+                .child(muted(
+                    format!("Profil actif : {}", shared.active_profile),
+                    pal,
+                ));
+        }
+
+        let body = v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(routing_toggle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_body()
+                            .text_color(pal.text_primary)
+                            .child("Activer les remappings de boutons définis dans le profil actif"),
+                    )
+                    .child(hook_status),
+            )
+            .child(profile_row);
+
+        panel(pal, "Remappings (hook souris Windows)", "mouse-pointer-click", body)
+    }
+
+    /// Sous-onglet « Boutons » : schéma de la souris + panneau d'action.
+    fn buttons_remap_section(
+        &mut self,
+        shared: &SharedState,
+        snap: &DeviceSnapshot,
+        profile: &Profile,
+        macro_choices: &[(String, String)],
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let remap_active = shared.remap_active;
+        let reported: Vec<u16> = snap.buttons.iter().map(|b| b.cid).collect();
+        let extras: Vec<String> = snap
+            .buttons
+            .iter()
+            .filter(|b| !CONTROL_SLOTS.iter().any(|slot| slot.cid == b.cid))
+            .map(|b| {
+                if b.name.trim().is_empty() {
+                    format!("Contrôle {:04X}", b.cid)
+                } else {
+                    format!("{} ({:04X})", b.name.trim(), b.cid)
+                }
+            })
+            .collect();
+        if !CONTROL_SLOTS.iter().any(|slot| slot.cid == self.buttons_selected) {
+            self.buttons_selected = 0x0052;
+        }
+        let selected = CONTROL_SLOTS
+            .iter()
+            .copied()
+            .find(|slot| slot.cid == self.buttons_selected)
+            .unwrap_or(CONTROL_SLOTS[0]);
+
+        // ---------- Panneau gauche : état du remap + schéma ----------
+        let mut diagram = v_flex()
+            .w_full()
+            .gap_2()
+            .child(muted(
+                "Cliquez un point sur la souris (vue de dessus ou de profil) ou une carte d'action pour modifier ce bouton. Les 11 boutons physiques sont remappables : les palettes G4 (arrière) et G5 (avant) ainsi que le pavé G du repose-pouce se trouvent sur la vue de profil.",
+                pal,
+            ));
+        if !self.config.routing_enabled {
+            diagram = diagram.child(callout(
+                cx,
+                Tone::Warning,
+                "Remappings désactivés : les boutons suivent leur action native (ou celle du profil embarqué) tant que l'interrupteur « Activer les remappings » est éteint.",
+            ));
+        } else if remap_active {
+            diagram = diagram.child(callout(
+                cx,
+                Tone::Success,
+                "Remap universel actif : les 11 boutons sont pilotés par DFWGHub (mode hôte + espion 0x8110 + hook souris).",
+            ));
+        } else if let Some(err) = &shared.remap_error {
+            diagram = diagram.child(callout(
+                cx,
+                Tone::Danger,
+                format!(
+                    "Remap universel impossible : {err}. Seuls les canaux du hook souris (clic molette, X1, X2) restent modifiables sur ce périphérique."
+                ),
+            ));
+        } else {
+            diagram = diagram.child(callout(
+                cx,
+                Tone::Info,
+                "Remap universel en attente du périphérique (espion de boutons 0x8110)…",
+            ));
+        }
+        diagram = diagram
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .child(self.buttons_stage(shared, profile, cx)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .child(self.buttons_side_stage(shared, profile, cx)),
+            );
+        let mut legend = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(theme::accent()),
+                    )
+                    .child(muted(
+                        if remap_active {
+                            "Remappable — remap universel actif (les 11 boutons)"
+                        } else {
+                            "Remappable via le hook souris (clic molette, X1, X2)"
+                        },
+                        pal,
+                    )),
+            );
+        if !remap_active {
+            legend = legend.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(10.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(pal.text_muted)
+                            .bg(pal.panel),
+                    )
+                    .child(muted("Firmware uniquement (non interceptable)", pal)),
+            );
+        }
+        if snap.simulated {
+            legend = legend.child(badge(cx, "SIMULATEUR — matériel simulé", Tone::Warning));
+        }
+        diagram = diagram.child(legend);
+        if !extras.is_empty() {
+            diagram = diagram.child(muted(
+                format!(
+                    "Autres contrôles signalés par le périphérique (hors schéma) : {}.",
+                    extras.join(", ")
+                ),
+                pal,
+            ));
+        }
+        let diagram_panel = panel(pal, "Schéma des boutons", "mouse", diagram);
+
+        // ---------- Panneau droit : action du bouton sélectionné ----------
+        let current = profile
+            .buttons
+            .get(&selected.cid)
+            .cloned()
+            .unwrap_or(Binding::Passthrough);
+        let detail_panel = self.buttons_detail_panel(
+            shared,
+            selected,
+            &current,
+            reported.contains(&selected.cid),
+            macro_choices,
+            pal,
+            window,
+            cx,
+        );
+
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_3()
+            .child(div().flex_1().min_w_0().child(diagram_panel))
+            .child(div().w(px(330.)).flex_shrink_0().child(detail_panel))
+            .into_any_element()
+    }
+
+    /// Scène « souris » : visuel officiel du G502 X PLUS + cartes d'action et
+    /// points chauds cliquables des boutons de la vue de dessus.
+    fn buttons_stage(&self, shared: &SharedState, profile: &Profile, cx: &mut Context<Self>) -> Div {
+        let pal = theme::palette(cx);
+        let remap_active = shared.remap_active;
+        let selected_cid = self.buttons_selected;
+
+        // ---------- Visuel de la souris (image officielle Logitech G) ----------
+        let mouse = img(mouse_image())
+            .absolute()
+            .left(px(MOUSE_X))
+            .top(px(MOUSE_Y))
+            .w(px(MOUSE_W))
+            .h(px(MOUSE_H));
+
+        let mut stage = div()
+            .relative()
+            .flex_shrink_0()
+            .w(px(STAGE_W))
+            .h(px(STAGE_H))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.page)
+            .overflow_hidden()
+            .child(mouse);
+
+        // ---------- Cartes d'action des boutons de la vue de dessus ----------
+        for slot in CONTROL_SLOTS.iter().copied().filter(|slot| slot.view == ControlView::Top) {
+            let card = slot_card(slot, profile, selected_cid, remap_active, pal, cx);
+            let card = match slot.side {
+                CalloutSide::Left => card.absolute().left(px(10.)).top(px(slot.card_top)),
+                CalloutSide::Right => card.absolute().right(px(10.)).top(px(slot.card_top)),
+            };
+            stage = stage.child(card);
+        }
+
+        // ---------- Halo et points chauds cliquables (vue de dessus) ----------
+        if let Some(slot) = CONTROL_SLOTS
+            .iter()
+            .copied()
+            .find(|slot| slot.cid == selected_cid && slot.view == ControlView::Top)
+        {
+            stage = stage.child(selection_halo(slot));
+        }
+        for slot in CONTROL_SLOTS.iter().copied().filter(|slot| slot.view == ControlView::Top) {
+            stage = stage.child(hotspot_pin(slot, remap_active, pal, cx));
+        }
+
+        stage
+    }
+
+    /// Scène « vue de profil » : visuel officiel de la souris de côté, points
+    /// chauds et cartes d'action des palettes G4/G5 et du pavé G.
+    fn buttons_side_stage(&self, shared: &SharedState, profile: &Profile, cx: &mut Context<Self>) -> Div {
+        let pal = theme::palette(cx);
+        let remap_active = shared.remap_active;
+        let selected_cid = self.buttons_selected;
+
+        let mouse = img(mouse_side_image())
+            .absolute()
+            .left(px(SIDE_IMG_X))
+            .top(px(SIDE_IMG_Y))
+            .w(px(SIDE_IMG_W))
+            .h(px(SIDE_IMG_H));
+
+        let mut stage = div()
+            .relative()
+            .flex_shrink_0()
+            .w(px(SIDE_W))
+            .h(px(SIDE_H))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.page)
+            .overflow_hidden()
+            .child(mouse)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(12.))
+                    .top(px(8.))
+                    .text_caption()
+                    .text_color(pal.text_muted)
+                    .child("Vue de profil"),
+            );
+
+        // ---------- Halo et points chauds cliquables (vue de profil) ----------
+        if let Some(slot) = CONTROL_SLOTS
+            .iter()
+            .copied()
+            .find(|slot| slot.cid == selected_cid && slot.view == ControlView::Side)
+        {
+            stage = stage.child(selection_halo(slot));
+        }
+        for slot in CONTROL_SLOTS.iter().copied().filter(|slot| slot.view == ControlView::Side) {
+            stage = stage.child(hotspot_pin(slot, remap_active, pal, cx));
+        }
+
+        // ---------- Cartes d'action sous le visuel de profil ----------
+        let mut cards = h_flex().w_full().justify_center().gap_2();
+        for slot in CONTROL_SLOTS.iter().copied().filter(|slot| slot.view == ControlView::Side) {
+            cards = cards.child(slot_card(slot, profile, selected_cid, remap_active, pal, cx));
+        }
+
+        v_flex().w_full().items_center().gap_2().child(stage).child(cards)
+    }
+
+    /// Panneau de droite : action actuelle et choix d'action du contrôle
+    /// sélectionné (ou explication « firmware uniquement »).
+    fn buttons_detail_panel(
+        &mut self,
+        shared: &SharedState,
+        slot: ControlSlot,
+        current: &Binding,
+        reported: bool,
+        macro_choices: &[(String, String)],
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cid = slot.cid;
+        let remap_active = shared.remap_active;
+        let remappable = slot_is_remappable(cid, remap_active);
+        let mut body = v_flex().w_full().min_w_0().gap_2();
+
+        // Nom, identifiant HID++ et badges d'état.
+        let mut badges = h_flex().w_full().flex_wrap().items_center().gap_2();
+        if remap_active {
+            badges = badges.child(badge(cx, "REMAPPABLE (remap universel)", Tone::Success));
+        } else if remappable {
+            badges = badges.child(badge(cx, "REMAPPABLE (hook souris)", Tone::Success));
+        } else {
+            badges = badges.child(badge(cx, "FIRMWARE UNIQUEMENT", Tone::Warning));
+        }
+        if reported {
+            badges = badges.child(badge(cx, "HID++", Tone::Info));
+        }
+        body = body.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_subheading()
+                        .text_color(pal.text_primary)
+                        .child(slot.name),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(MONO)
+                        .text_body()
+                        .text_color(pal.text_muted)
+                        .child(format!("0x{cid:04X}")),
+                ),
+        );
+        body = body.child(badges);
+
+        // Action actuelle.
+        let current_label = if remappable {
+            model::binding_label(current)
+        } else {
+            format!("{} (firmware)", slot.native)
+        };
+        body = body.child(divider(pal));
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(px(2.))
+                .child(muted("Action actuelle", pal))
+                .child(
+                    div()
+                        .text_subheading()
+                        .text_color(pal.text_primary)
+                        .child(current_label),
+                ),
+        );
+
+        if remappable {
+            if !self.config.routing_enabled {
+                body = body.child(callout(
+                    cx,
+                    Tone::Warning,
+                    "Remappings désactivés : cette action ne sera pas appliquée tant que l'interrupteur « Activer les remappings » est éteint.",
+                ));
+            } else if !remap_active {
+                let message = match &shared.remap_error {
+                    Some(err) => format!(
+                        "Remap universel inactif : {err}. Seuls le clic molette (0x0052), le bouton retour (0x0053) et le bouton avancer (0x0056) passent par le hook souris sur ce périphérique."
+                    ),
+                    None => "Remap universel en attente du périphérique (espion de boutons 0x8110)…".to_string(),
+                };
+                body = body.child(callout(cx, Tone::Warning, message));
+            }
+            let kind = binding_kind(current);
+            let mut kinds_row = h_flex().w_full().flex_wrap().items_center().gap_2();
+            for (index, label) in BINDING_KINDS.iter().enumerate() {
+                let selected = index == kind;
+                kinds_row = kinds_row.child(
+                    chip(
+                        format!("binding-kind-{cid:04x}-{index}"),
+                        *label,
+                        selected,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_binding_kind(cid, index, cx)
+                    })),
+                );
+            }
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(muted("Choisir une action", pal))
+                    .child(kinds_row),
+            );
+
+            match current {
+                Binding::Passthrough => {
+                    body = body.child(muted(
+                        if remap_active {
+                            "Le bouton garde son action native : DFWGHub intercepte l'appui et réémet lui-même le clic ou le geste d'origine (clics gauche/droit, palettes X1/X2, clic molette, inclinaisons, DPI Shift du pavé G, profil suivant du G9, paliers DPI des G7/G8)."
+                        } else {
+                            "Le bouton garde son action native."
+                        },
+                        pal,
+                    ));
+                }
+                Binding::Disabled => {
+                    body = body.child(muted(
+                        "Le clic est avalé : le bouton ne fait plus rien.",
+                        pal,
+                    ));
+                }
+                Binding::DpiCycle => {
+                    body = body.child(muted(
+                        "Chaque appui passe au palier DPI suivant du périphérique.",
+                        pal,
+                    ));
+                }
+                Binding::SmartShiftToggle => {
+                    body = body.child(muted(
+                        "Chaque appui bascule entre roue libre et roue crantée (si le matériel accepte l'écriture ; sinon l'action est consignée en erreur dans le journal).",
+                        pal,
+                    ));
+                }
+                Binding::ProfileNext => {
+                    body = body.child(muted(
+                        "Chaque appui active le profil suivant de la liste.",
+                        pal,
+                    ));
+                }
+                Binding::Key {
+                    key,
+                    ctrl,
+                    alt,
+                    shift,
+                    win,
+                } => {
+                    let input_key = format!("binding_key:{cid:04x}");
+                    self.set_input_if_changed(
+                        &input_key,
+                        key.clone(),
+                        "ex. F13, A, ESPACE",
+                        window,
+                        cx,
+                    );
+                    let key_input =
+                        self.input(&input_key, key.clone(), "ex. F13, A, ESPACE", window, cx);
+                    body = body.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_body()
+                                    .text_color(pal.text_muted)
+                                    .child("Touche :"),
+                            )
+                            .child(div().w(px(140.)).child(control_input(&key_input))),
+                    );
+                    let mut mods = h_flex().w_full().flex_wrap().items_center().gap_3();
+                    for (which, label, checked) in [
+                        (0usize, "Ctrl", *ctrl),
+                        (1, "Alt", *alt),
+                        (2, "Maj", *shift),
+                        (3, "Win", *win),
+                    ] {
+                        mods = mods.child(
+                            toggle(format!("binding-mod-{cid:04x}-{which}"), checked)
+                                .label(label)
+                                .accessibility_label(format!(
+                                    "Modificateur {label} pour le contrôle {cid:04X}"
+                                ))
+                                .on_click(Self::on_switch(cx, move |this, value, _window, cx| {
+                                    this.set_binding_modifier(cid, which, value, cx)
+                                })),
+                        );
+                    }
+                    body = body.child(mods);
+                    if model::key_to_vk(key).is_none() {
+                        body = body.child(
+                            div()
+                                .text_body()
+                                .text_color(pal.text_danger)
+                                .child(format!(
+                                    "Touche inconnue : « {key} ». Exemples valides : F13, A, ESPACE, MEDIAPLAY, LWIN."
+                                )),
+                        );
+                    } else {
+                        body = body.child(muted(
+                            "Maintient la touche (et les modificateurs) tant que le bouton est pressé.",
+                            pal,
+                        ));
+                    }
+                }
+                Binding::Macro { macro_id } => {
+                    let mut row = h_flex().w_full().flex_wrap().items_center().gap_2();
+                    for (index, (id, name)) in macro_choices.iter().enumerate() {
+                        let selected = id == macro_id;
+                        let id_owned = id.clone();
+                        row = row.child(
+                            chip(
+                                format!("binding-macro-{cid:04x}-{index}"),
+                                name.clone(),
+                                selected,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_binding_macro(cid, id_owned.clone(), cx)
+                            })),
+                        );
+                    }
+                    body = body.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(muted("Macro à jouer", pal))
+                            .child(row),
+                    );
+                    if macro_choices.is_empty() {
+                        body = body.child(muted(
+                            "Aucune macro définie : créez-en une dans le sous-onglet « Macros ».",
+                            pal,
+                        ));
+                    } else if !macro_id.is_empty()
+                        && !macro_choices.iter().any(|(id, _)| id == macro_id)
+                    {
+                        body = body.child(muted(
+                            format!("Macro introuvable : {macro_id} (choisissez-en une autre)."),
+                            pal,
+                        ));
+                    } else {
+                        body = body.child(muted(
+                            "La macro est jouée à chaque appui sur le bouton.",
+                            pal,
+                        ));
+                    }
+                }
+            }
+        } else {
+            body = body.child(callout(
+                cx,
+                Tone::Danger,
+                "Ce bouton n'est pas remappable sur ce périphérique : le remap universel nécessite l'espion de boutons HID++ 0x8110 (G502 X PLUS et souris compatibles), ou à défaut l'un des canaux du hook souris (clic molette 0x0052, bouton retour 0x0053, bouton avancer 0x0056). Son action native reste définie par le firmware ou un profil embarqué.",
+            ));
+            body = body.child(muted(format!("Action native : {}", slot.native), pal));
+        }
+
+        panel(pal, "Action du bouton", "square-pen", body)
+    }
+
+    /// Sélectionne un contrôle dans le schéma (point chaud ou carte d'action).
+    fn select_control(&mut self, cid: u16, cx: &mut Context<Self>) {
+        if self.buttons_selected != cid {
+            self.buttons_selected = cid;
+            cx.notify();
+        }
+    }
+
+    /// Sous-onglet « Macros » : liste des macros à gauche, éditeur d'étapes à droite.
+    fn buttons_macros_section(
+        &mut self,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // ---------- Liste des macros + création ----------
+        let mut list_body = v_flex()
+            .w_full()
+            .gap_2()
+            .child(muted(
+                "Une macro est une suite de touches, pauses et textes envoyée au poste par DFWGHub (touches synthétiques Windows). Elle peut être lancée manuellement ou liée à un bouton remappable. Les touches sont désignées par leur nom (ex. F13, A, ESPACE, MEDIAPLAY, CTRL) et le texte est tapé en disposition US.",
+                pal,
+            ));
+        let macro_input = self.input(
+            "macro_new",
+            self.new_macro_name.clone(),
+            "nom de la nouvelle macro",
+            window,
+            cx,
+        );
+        list_body = list_body.child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w(px(150.)).child(control_input(&macro_input)))
+                .child(
+                    control_button("macro-create")
+                        .outline()
+                        .icon(icon("plus"))
+                        .label("Créer la macro")
+                        .on_click(cx.listener(|this, _, window, cx| this.create_macro(window, cx))),
+                ),
+        );
+
+        if !self.config.macros.is_empty() {
+            if self.macro_idx >= self.config.macros.len() {
+                self.macro_idx = self.config.macros.len() - 1;
+            }
+            let choices: Vec<(usize, String)> = self
+                .config
+                .macros
+                .iter()
+                .enumerate()
+                .map(|(index, m)| (index, m.display_name().to_string()))
+                .collect();
+            let mut chips_row = h_flex().w_full().flex_wrap().items_center().gap_2();
+            for (index, name) in choices {
+                let selected = index == self.macro_idx;
+                chips_row = chips_row.child(
+                    chip(("macro-chip", index), name, selected, pal).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if this.macro_idx != index {
+                                this.macro_idx = index;
+                                this.step_sync_sig.clear();
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            list_body = list_body.child(chips_row);
+        } else {
+            list_body = list_body.child(muted("Aucune macro pour le moment.", pal));
+        }
+        let list_panel = div()
+            .w(px(330.))
+            .flex_shrink_0()
+            .child(panel(pal, "Macros", "zap", list_body));
+
+        // ---------- Éditeur d'étapes ----------
+        let editor_panel: Div = if self.config.macros.is_empty() {
+            panel(
+                pal,
+                "",
+                "file-text",
+                muted(
+                    "Créez une macro à gauche pour en éditer les étapes.",
+                    pal,
+                ),
+            )
+        } else {
+            let macro_def = self.config.macros[self.macro_idx].clone();
+            let id = macro_def.id.clone();
+            let name_key = format!("macro_name:{id}");
+            self.set_input_if_changed(
+                &name_key,
+                macro_def.name.clone(),
+                "nom de la macro",
+                window,
+                cx,
+            );
+            let name_input =
+                self.input(&name_key, macro_def.name.clone(), "nom de la macro", window, cx);
+
+            let mut editor = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .p(px(12.))
+                .rounded(pal.control_radius)
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.page)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(muted("Macro", pal))
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_body()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(id.clone()),
+                        )
+                        .child(muted("Nom :", pal))
+                        .child(div().w(px(200.)).child(control_input(&name_input)))
+                        .child(
+                            control_button("macro-delete")
+                                .danger()
+                                .icon(icon("x"))
+                                .label("Supprimer la macro")
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_macro(cx))),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_subheading()
+                        .text_color(pal.text_primary)
+                        .child("Étapes"),
+                );
+
+            if macro_def.steps.is_empty() {
+                editor = editor.child(muted(
+                    "Aucune étape : ajoutez-en avec les boutons ci-dessous.",
+                    pal,
+                ));
+            }
+
+            // Les saisies des étapes sont resynchronisées quand la structure
+            // change (ajout, retrait, conversion, changement de macro).
+            let kinds: Vec<usize> = macro_def.steps.iter().map(step_kind).collect();
+            let sig = format!("{}:{}:{:?}", id, macro_def.steps.len(), kinds);
+            let resync = self.step_sync_sig != sig;
+            if resync {
+                self.step_sync_sig = sig;
+            }
+
+            for (index, step) in macro_def.steps.iter().enumerate() {
+                let key_key = format!("step_key:{id}:{index}");
+                let text_key = format!("step_text:{id}:{index}");
+                let ms_key = format!("step_ms:{id}:{index}");
+                let (key_val, text_val, ms_val) = match step {
+                    MacroStep::Tap { key, hold_ms } => {
+                        (Some(key.clone()), None, Some(hold_ms.to_string()))
+                    }
+                    MacroStep::KeyDown { key } | MacroStep::KeyUp { key } => {
+                        (Some(key.clone()), None, None)
+                    }
+                    MacroStep::Delay { ms } => (None, None, Some(ms.to_string())),
+                    MacroStep::Text { text, hold_ms } => {
+                        (None, Some(text.clone()), Some(hold_ms.to_string()))
+                    }
+                };
+                if resync {
+                    if let Some(value) = &key_val {
+                        self.set_input_if_changed(
+                            &key_key,
+                            value.clone(),
+                            "ex. F13, A, ESPACE",
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some(value) = &text_val {
+                        self.set_input_if_changed(
+                            &text_key,
+                            value.clone(),
+                            "texte à taper (disposition US)",
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some(value) = &ms_val {
+                        self.set_input_if_changed(&ms_key, value.clone(), "ms", window, cx);
+                    }
+                }
+                let key_input = key_val.map(|value| {
+                    self.input(&key_key, value, "ex. F13, A, ESPACE", window, cx)
+                });
+                let text_input = text_val.map(|value| {
+                    self.input(&text_key, value, "texte à taper (disposition US)", window, cx)
+                });
+                let ms_input = ms_val.map(|value| self.input(&ms_key, value, "ms", window, cx));
+
+                let mut row = h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .flex_shrink_0()
+                            .font_family(MONO)
+                            .text_caption()
+                            .text_color(pal.text_muted)
+                            .child(format!("{}.", index + 1)),
+                    );
+                let current_kind = step_kind(step);
+                for (kind, label) in STEP_KINDS.iter().enumerate() {
+                    let selected = kind == current_kind;
+                    row = row.child(
+                        chip(
+                            format!("step-kind-{id}-{index}-{kind}"),
+                            *label,
+                            selected,
+                            pal,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.convert_step_kind(index, kind, cx)
+                        })),
+                    );
+                }
+                match step {
+                    MacroStep::Tap { .. } => {
+                        if let Some(input) = &key_input {
+                            row = row.child(div().w(px(140.)).child(control_input(input)));
+                        }
+                        row = row.child(muted("pendant", pal));
+                        if let Some(input) = &ms_input {
+                            row = row
+                                .child(div().w(px(64.)).child(control_input(input)))
+                                .child(muted("ms", pal));
+                        }
+                    }
+                    MacroStep::KeyDown { .. } | MacroStep::KeyUp { .. } => {
+                        if let Some(input) = &key_input {
+                            row = row.child(div().w(px(140.)).child(control_input(input)));
+                        }
+                    }
+                    MacroStep::Delay { .. } => {
+                        row = row.child(muted("attendre", pal));
+                        if let Some(input) = &ms_input {
+                            row = row
+                                .child(div().w(px(84.)).child(control_input(input)))
+                                .child(muted("ms", pal));
+                        }
+                    }
+                    MacroStep::Text { .. } => {
+                        if let Some(input) = &text_input {
+                            row = row.child(div().w(px(220.)).child(control_input(input)));
+                        }
+                        row = row.child(muted("par caractère", pal));
+                        if let Some(input) = &ms_input {
+                            row = row
+                                .child(div().w(px(64.)).child(control_input(input)))
+                                .child(muted("ms", pal));
+                        }
+                    }
+                }
+                row = row.child(
+                    control_button(format!("step-remove-{id}-{index}"))
+                        .ghost()
+                        .icon(icon("x"))
+                        .tooltip("Retirer cette étape")
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_step(index, cx))),
+                );
+                editor = editor.child(row);
+            }
+
+            let mut add_row = h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(muted("Ajouter :", pal));
+            for (kind, label) in [
+                (0usize, "+ Appui (tap)"),
+                (1, "+ Maintenir"),
+                (2, "+ Relâcher"),
+                (3, "+ Pause"),
+                (4, "+ Texte"),
+            ] {
+                add_row = add_row.child(
+                    control_button(("step-add", kind))
+                        .outline()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.add_step(kind, cx))),
+                );
+            }
+            editor = editor.child(add_row);
+
+            let run_name = macro_def.display_name().to_string();
+            let run_steps = macro_def.steps.clone();
+            editor = editor.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        control_button("macro-run")
+                            .primary()
+                            .icon(icon("play"))
+                            .label("Exécuter (départ dans 3 s)")
+                            .tooltip("Placez le curseur dans la fenêtre cible : la macro démarre après 3 secondes")
+                            .disabled(macro_def.steps.is_empty())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_macro(run_name.clone(), run_steps.clone(), cx)
+                            })),
+                    )
+                    .child(muted(format!("{} étape(s)", macro_def.steps.len()), pal)),
+            );
+
+            panel(pal, "Étapes de la macro", "list-restart", editor)
+        };
+
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_3()
+            .child(list_panel)
+            .child(div().flex_1().min_w_0().child(editor_panel))
+            .into_any_element()
+    }
+}

@@ -1,0 +1,222 @@
+# DFWGHub
+
+> Remplacement léger de Logitech G HUB en Rust : pilote HID++ 2.0 direct, interface native GPUI, zone de notification et CLI complète — sans Electron.
+
+![DFWGHub, onglet Boutons & macros : les 11 boutons du G502 X PLUS sont remappables, remap universel actif](artifacts/dfwghub-boutons-actif.png)
+
+## En bref
+
+- **Binaire unique** : `DFWGHub.exe` release = **20,4 Mo** (21 381 120 octets) contre **648 Mo** pour G HUB dans `C:\Program Files\LGHUB` et **1,5 Go** de données dans `C:\ProgramData\LGHUB` sur ce poste.
+- **Mémoire** : environ **62 Mo** de mémoire de travail en mode démo, fenêtre ouverte (build release, mesure `Get-Process` après 10 à 15 s de fonctionnement).
+- **Aucune dépendance Electron / Chromium** : rendu natif GPUI (`gpui-pre`), présentation inspirée d'OpenLogi.
+- **Les 11 boutons physiques du G502 X PLUS sont remappables**, y compris les deux palettes latérales et les trois boutons G7/G8/G9 — plus aucun bouton « firmware uniquement » quand le remap universel est actif.
+- **Vit dans la zone de notification** : fermer la fenêtre laisse DFWGHub tourner ; le menu de l'icône permet d'ouvrir, de mettre les remappings en pause ou de quitter proprement (la souris est rendue à son firmware).
+- **43 tests automatisés** (27 pour la bibliothèque `logi-hid`, 16 pour `DFWGHub`).
+- **Deux briques** : une bibliothèque HID++ 2.0 réutilisable (`crates/logi-hid`) et l'application (`crates/dfwghub`), pilotable en GUI ou en CLI.
+
+## Installation
+
+Deux formats sont publiés dans chaque release GitHub (**Releases** du dépôt) :
+
+- **Installateur** `DFWGHub-Setup-<version>-build.<N>.exe` : installation par utilisateur dans `%LOCALAPPDATA%\Programs\DFWGHub`, sans droits administrateur. Propose un raccourci Bureau (coché) et le lancement au démarrage de session (décoché par défaut). Ajoute une entrée « Applications » et un désinstalleur ; la désinstallation laisse la configuration intacte. Refuse de s'installer ou de se désinstaller tant que DFWGHub tourne : le quitter d'abord depuis l'icône de notification.
+- **Exécutable portable** `DFWGHub-<version>-build.<N>-portable.exe` : le binaire seul, à lancer où l'on veut ; il crée sa configuration dans `%APPDATA%\DFWGHub\config.json`.
+
+## Aperçu de l'interface
+
+| | |
+|---|---|
+| ![Périphériques](artifacts/dfwghub-peripheriques.png) Périphériques : identité, firmware, batterie, profils embarqués, fonctions HID++ | ![Capteurs & molette](artifacts/dfwghub-capteurs.png) Capteurs & molette : DPI, paliers, taux de rapport, SmartShift |
+| ![Boutons & macros](artifacts/dfwghub-boutons.png) Boutons & macros : schéma interactif, 11 boutons, actions | ![Éclairage](artifacts/dfwghub-eclairage.png) Éclairage RGB (expérimental) |
+| ![Profils & applications](artifacts/dfwghub-profils.png) Profils & applications : bascule par application, éditeur | ![Journal](artifacts/dfwghub-journal.png) Journal des opérations |
+
+Captures prises en mode démo (`--demo`) : le périphérique affiché est simulé.
+
+## État de vérification (à lire avant de parler de parité complète)
+
+| Domaine | État | Détail |
+|---|---|---|
+| Protocole HID++ 2.0 (découverte, fonctions, erreurs) | Testé + matériel réel | 27 tests unitaires sur simulateur ; séquence de fonctions du G502 X PLUS lue en direct |
+| Détection, identité, firmware, batterie | Vérifié sur G502 X PLUS | Lecture réelle (batterie ~44 %, sans fil) |
+| DPI, paliers, taux de rapport | Vérifié sur matériel réel | Écritures/lectures réelles (3200 DPI, 1000 Hz) |
+| Profils embarqués (lecture, mode hôte, activation) | Vérifié sur matériel réel | Dump de la mémoire embarquée, CRC contrôlés ; **aucune écriture** en mémoire embarquée |
+| SmartShift | Lecture seule sur G502 X PLUS | La fonction 0x2121 répond en lecture mais n'accepte pas d'écriture sur ce modèle : l'interface l'indique |
+| Boutons : table des 11 emplacements et mappage 0x8110 | Vérifié sur matériel réel | Correspondance emplacement → bit d'espion → bouton établie par captures guidées ; mappage relu après écriture |
+| Remap universel des 11 boutons (mode hôte + espion 0x8110 + hook souris) | Vérifié sur matériel réel et simulateur | Hook et espion vus en direct ; test automatisé de bout en bout sur simulateur (pilotage, DPI Shift maintenu, restauration) |
+| Restauration à la sortie (pause, Quitter, Ctrl+C) | Vérifié sur simulateur + relecture réelle | Mappage usine et mode d'origine relus après arrêt du moteur ; test automatisé dédié |
+| Interface graphique GPUI (6 onglets) | Vérifiée en démo | Chaque onglet ouvert et capturé ; interactions souris/clavier testées par automatisation |
+| Zone de notification (icône, menu, pause, quitter) | Vérifiée en démo sous Windows 11 | Fermeture → fenêtre masquée, processus vivant ; clic → réouverture ; Pause/Reprendre persistant ; Quitter → code 0, icône retirée |
+| Éclairage RGB (0x8071) | Expérimental | Séquence reprise de Solaar, non observée en vrai sur le matériel |
+| Macros clavier | Simulateur uniquement | Envoi de touches synthétiques (Windows) ; non validées avec l'application réelle |
+| Bascule par application | Simulateur + logique testée | Détection de la fenêtre au premier plan et bascule couvertes par les tests |
+| Parcours physique complet des 11 boutons avec l'application finale | **Pas encore fait** | Chaque emplacement a été vu individuellement lors des captures ; un passage complet souris en main reste à faire |
+| Autres modèles Logitech | Non testé | Le protocole est générique, mais seul un G502 X PLUS a été branché |
+
+## Ce que DFWGHub sait faire
+
+- Détecter les périphériques HID++ 2.0 (récepteurs Lightspeed, USB, Bluetooth), lire identité, firmware, batterie, fonctions exposées.
+- Lire et régler DPI, paliers de DPI, taux de rapport (125 à 8000 Hz selon le matériel), éclairage RGB (expérimental).
+- Lire les profils embarqués, repasser en mode hôte, activer un profil embarqué.
+- **Remapper les 11 boutons physiques** du G502 X PLUS vers : action native, désactivé, touche ou raccourci clavier, macro, palier DPI suivant, bascule SmartShift, profil suivant.
+- Faire tenir le **DPI Shift** sur le pavé G (emplacement 5) : tant que le bouton est tenu, le DPI passe au palier le plus bas configuré (ou 400 DPI à défaut), puis revient au relâchement.
+- Gérer des **profils logiques** avec bascule automatique selon l'application au premier plan (DPI, taux, SmartShift, liaisons de boutons).
+- Enregistrer et exécuter des **macros clavier** (`tap:`, `down:`, `up:`, `wait:`, `text:`).
+- Vivre dans la **zone de notification** et rendre la souris proprement quand on quitte.
+
+## Les 11 boutons remappables (G502 X PLUS)
+
+Un bouton physique n'est réellement remappable que si le logiciel peut à la fois **voir son appui** et **empêcher Windows de réagir à côté**. HID++ 2.0 offre les deux avec la fonction **0x8110 (Mouse Button Spy)** : on met la souris en mode hôte, on redirige chaque emplacement vers un bouton HID « muet » que Windows ignore, on démarre l'espion, et un hook souris global capture ces boutons pour les confier au moteur de DFWGHub, qui exécute la liaison choisie ou rejoue le comportement d'origine.
+
+| Emplacement | Bouton | CID HID++ | Canal HID en remap universel | Comportement d'origine |
+|---|---|---|---|---|
+| 1 | Clic gauche | `0050` | 6 (muet, lu par l'espion) | Clic gauche |
+| 2 | Clic droit | `0051` | 7 (muet, lu par l'espion) | Clic droit |
+| 3 | Clic molette | `0052` | 8 (muet, lu par l'espion) | Clic molette |
+| 4 | Palette arrière G4 | `0053` | 9 (muet, lu par l'espion) | Bouton X1 (retour) |
+| 5 | Pavé G (repose-pouce) | `00C3` | 10 (muet, lu par l'espion) | DPI Shift maintenu |
+| 6 | Palette avant G5 | `0056` | 11 (muet, lu par l'espion) | Bouton X2 (avancer) |
+| 7 | Inclinaison gauche | `005B` | 12 (muet, lu par l'espion) | Molette horizontale −120 |
+| 8 | Inclinaison droite | `005D` | 13 (muet, lu par l'espion) | Molette horizontale +120 |
+| 9 | G9 (sous la molette) | `00C4` | 3, puis hook souris | Profil suivant |
+| 10 | G8 (près du clic gauche) | `00C5` | 4, puis hook souris | DPI suivant |
+| 11 | G7 (bas) | `00C6` | 5, puis hook souris | DPI précédent |
+
+Notes :
+
+- Les emplacements 9 à 11 ne sont pas exposés par l'espion sur ce modèle : ils passent par les canaux X1/X2/clic molette, que le hook intercepte et avale pendant le remap.
+- Le petit bouton rond au-dessus du G9, sous la molette, ne fait pas partie des 11 emplacements remappables.
+- Les événements injectés par DFWGHub lui-même sont ignorés par le hook (pas de boucle).
+- Le mappage usine du profil embarqué 1 (boutons 1 à 11 dans l'ordre) est conservé dans la mémoire de la souris : rien n'y est écrit.
+
+### Activer le remap universel
+
+1. Onglet **Boutons & macros**, interrupteur **« Activer les remappings des boutons définis dans le profil actif »**. Le réglage est enregistré dans la configuration (`routing_enabled`) et réappliqué au démarrage.
+2. Cliquer un point du schéma (ou une carte) puis choisir l'action dans le panneau de droite.
+3. En pause (interrupteur éteint, ou entrée **« Mettre les remappings en pause »** du menu de l'icône) : l'espion est arrêté, le mappage usine est réécrit, le mode d'origine est restauré, les actions maintenues sont relâchées.
+
+## Zone de notification
+
+- Fermer la fenêtre (croix) **masque** DFWGHub : il continue de tourner dans la zone de notification.
+- Clic gauche sur l'icône : réaffiche la fenêtre. Clic droit : menu **Ouvrir DFWGHub**, **Mettre les remappings en pause / Reprendre les remappings**, **Quitter**.
+- **Quitter** arrête proprement le moteur : le remap universel est désactivé et la souris est rendue à son firmware avant la sortie du processus (attente bornée à 6 s si la souris ne répond plus).
+- `DFWGHub run` en console se termine de la même façon sur Ctrl+C / Ctrl+Arrêt.
+- Windows 11 range les nouvelles icônes dans le tiroir « afficher les icônes cachées » : y épingler DFWGHub si vous voulez l'icône en permanence sur la barre des tâches.
+
+## Démarrage rapide
+
+Prérequis : Rust (stable) et, sous Windows, les outils de compilation MSVC.
+
+```powershell
+# mode démo (périphérique simulé, aucun matériel requis) — interface graphique
+cargo run --release -p dfwghub -- --demo
+
+# matériel réel
+cargo run --release -p dfwghub
+
+# binaire seul
+.\target\release\DFWGHub.exe --demo
+```
+
+Quelques commandes (ajouter `--demo` avant la sous-commande pour le simulateur) :
+
+```powershell
+DFWGHub devices                         # périphériques HID++ 2.0 détectés
+DFWGHub info                            # état complet, lecture seule
+DFWGHub dpi 1600                        # règle le DPI
+DFWGHub rate 1000                       # taux de rapport
+DFWGHub smartshift --mode ratchet       # smart, free ou ratchet (si le matériel l'accepte)
+DFWGHub onboard --profile 1             # active un profil embarqué ; --host pour revenir au mode logiciel
+DFWGHub battery
+DFWGHub rgb --color 0066FF              # expérimental ; --release pour rendre la main au firmware
+DFWGHub buttons                         # 11 boutons, CID et capacité de remap
+DFWGHub config --path                   # chemin de la configuration
+DFWGHub profile list
+DFWGHub profile set Jeu --app game.exe --dpi 800 --rate 1000 --smartshift ratchet
+DFWGHub profile apply Jeu
+DFWGHub profile auto --exe game.exe --dry-run
+DFWGHub macro add combo --name "Combo" --steps "down:CTRL; tap:C; up:CTRL; wait:100"
+DFWGHub macro run combo --delay-secs 3
+DFWGHub run                             # surveillance sans GUI : hook souris + bascule par application
+```
+
+Toutes les commandes de lecture acceptent `--json`.
+
+## Configuration
+
+- Fichier : `%APPDATA%\DFWGHub\config.json` (sous Linux/macOS : `$XDG_CONFIG_HOME/DFWGHub/config.json` ou `~/.config/DFWGHub/config.json`).
+- Contient : profils (nom, application associée, DPI, taux, SmartShift, liaisons de boutons par CID), macros, réglages par périphérique (paliers DPI, couleur RGB), profil actif, `routing_enabled`, `auto_switch`.
+- Un fichier absent ou illisible retombe sur les valeurs par défaut, avec le routage désactivé.
+- **Ancienne configuration** : si `%APPDATA%\DFWGHub\config.json` n'existe pas encore, DFWGHub lit `%APPDATA%\ghub-lite\config.json` (nom précédent de l'application) pour ne pas perdre profils, macros et liaisons ; le premier enregistrement écrit dans le nouvel emplacement.
+
+## Limites connues
+
+- **Parcours physique final** : les 11 emplacements et le hook ont été vérifiés sur la vraie souris lors des captures, et le remap complet est couvert par un test automatisé sur simulateur ; un essai complet avec l'application finale, tous boutons pressés à la main, reste à faire.
+- **SmartShift** : lecture seule sur le G502 X PLUS (l'écriture n'est pas acceptée par le firmware de ce modèle).
+- **Éclairage RGB** : expérimental, séquence non observée en vrai.
+- **Macros** : exécutées par envoi de touches synthétiques, non validées avec l'application réelle.
+- **Mémoire embarquée** : lecture, mode hôte et activation de profil uniquement — aucune écriture de profil ni de mappage dans la mémoire de la souris.
+- **Démarrage automatique** : non activé par défaut ; l'installateur propose l'option « Lancer au démarrage de session » (raccourci dans `shell:startup`), que l'on peut aussi ajouter à la main avec le build portable.
+- **Windows uniquement** pour le hook souris, la zone de notification et l'injection de touches ; ailleurs, la CLI de lecture/écriture HID++ compile, mais le remap universel n'est pas disponible.
+- **Veille profonde** : après environ 3 minutes d'inactivité, la souris ne répond plus jusqu'à ce qu'on la réveille ; les commandes échouent alors avec « aucun périphérique HID++ 2.0 détecté ».
+- **Autres périphériques** : seul le G502 X PLUS a été testé ; les fonctions absentes sont simplement masquées ou signalées.
+
+## Intégration continue et releases
+
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) tourne à **chaque push** (et manuellement via *Run workflow*) sur `windows-latest` :
+
+1. lit la version en tête de `Cargo.toml` et forme l'identifiant `<version>-build.<numéro de run>` ;
+2. compile `DFWGHub.exe` en release (`cargo build --release --locked -p dfwghub`), avec cache Cargo ;
+3. construit l'installateur NSIS (`installer/DFWGHub.nsi`) et prépare le portable ;
+4. téléverse les deux fichiers comme artefacts du workflow ;
+5. sur `main` (ou `master`) et en lancement manuel, publie une **release GitHub** avec le tag `v<version>-build.<N>` et les deux fichiers en pièces jointes.
+
+Les pushs sur une autre branche compilent et produisent seulement les artefacts, sans publier de release. Pour changer de version, modifier `version` dans `Cargo.toml` ; chaque build reste publié séparément grâce au numéro de run. L'installateur se compile aussi à la main : `makensis /DVERSION=0.1.0 installer\DFWGHub.nsi` (depuis la racine, après un build release ; le dossier `dist/` doit exister).
+
+## Analyse REA de G HUB (`research/`)
+
+Avant d'écrire du code, le fonctionnement de G HUB a été inspecté avec REA (analyse statique, sans exécuter le bundle) :
+
+- `research/ghub-app-summary.json` : synthèse de l'analyse de `C:\Program Files\LGHUB\resources\app.asar` (archive Electron lue comme texte inerte ; 130 fichiers inventoriés, 5 fichiers JavaScript analysés en profondeur, 207 constats). Conclusion : le front de G HUB est une application Electron/JavaScript, et les échanges matériels ne sont pas faits en JavaScript clair dans ce bundle — ils passent par les composants natifs de Logitech. La couverture sémantique de l'analyse est partielle (limites détaillées dans le fichier).
+- `research/ghub-app-evidence.json` : preuves complètes (78 Mo) pour qui veut rejouer l'analyse.
+- `research/refs/` : extraits de **Solaar** (projet tiers, licence GPL-2.0) consultés comme documentation du protocole HID++ 2.0 (0x8071 RGB, 0x8110, SmartShift…) ; aucun code n'en est repris.
+
+C'est ce qui a guidé le choix de DFWGHub : parler HID++ 2.0 directement depuis un binaire Rust natif, sans embarquer de navigateur.
+
+## Structure du projet
+
+```
+.github/workflows/
+  release.yml          compilation Windows, installateur, portable et release GitHub
+crates/
+  logi-hid/            bibliothèque HID++ 2.0 (transport hidapi, fonctions, simulateur, 27 tests)
+  dfwghub/             application DFWGHub
+    build.rs           icône et informations de version intégrées dans DFWGHub.exe (Windows)
+    src/main.rs        point d'entrée (CLI ou GUI)
+    src/commands.rs    sous-commandes CLI
+    src/engine.rs      moteur : découverte, profils, remap universel, arrêt propre
+    src/platform.rs    hook souris Windows, injection, fenêtre au premier plan
+    src/tray.rs        icône et menu de la zone de notification
+    src/slots.rs       table canonique des 11 boutons
+    src/model.rs       configuration, profils, macros, liaisons
+    src/devops.rs      accès périphériques, aperçus
+    src/gui/           interface GPUI (onglets, thème, widgets)
+    assets/            rendus officiels G502 X PLUS, icônes (dfwghub.ico, tray_icon.bin)
+installer/
+  DFWGHub.nsi          script NSIS de l'installateur
+artifacts/             captures de l'interface
+research/              sorties REA et références Solaar (le bundle de preuves de 78 Mo n'est pas versionné)
+LICENSE                licence MIT
+```
+
+Tests : `cargo test -q -p logi-hid` (27) et `cargo test -q -p dfwghub` (16). Build release : `cargo build --release -p dfwghub` (profil `opt-level = "s"`, LTO fine, `strip`).
+
+Exemple de sonde matérielle en lecture seule : `cargo run -p logi-hid --example probe`.
+
+## Attributions et licences
+
+- **DFWGHub** : licence MIT (voir [`LICENSE`](LICENSE)).
+- **Présentation** : inspirée d'**[OpenLogi](https://github.com/AprilNEA/OpenLogi)** d'AprilNEA (MIT OR Apache-2.0) — palette et thèmes clair/sombre adaptés, mise en page des onglets et de l'onglet Boutons d'après OpenLogi et les captures de G HUB.
+- **[gpui-kit](https://github.com/longbridge/gpui-kit)** v0.8.1 (Apache-2.0) : composants et ouverture de fenêtre.
+- **[GPUI](https://github.com/zed-industries/zed)** (`gpui-pre` 0.3.10, Apache-2.0, Zed Industries) : moteur d'interface.
+- **Rendus du G502 X PLUS** : images officielles Logitech, © Logitech. Logitech, G HUB et G502 X PLUS sont des marques de Logitech Europe S.A. ou de ses filiales ; DFWGHub est un projet indépendant, sans affiliation avec Logitech.
+- **Solaar** : extraits de référence dans `research/refs/`, © leurs auteurs, GPL-2.0 — documentation uniquement, non liés au binaire.
+- **REA** : sorties d'analyse dans `research/`, utilisées comme référence de conception.
