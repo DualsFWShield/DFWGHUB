@@ -22,7 +22,7 @@ Dépôt : [github.com/DualsFWShield/DFWGHUB](https://github.com/DualsFWShield/DF
 
 Deux formats sont publiés dans chaque release GitHub (**Releases** du dépôt) :
 
-- **Installateur** `DFWGHub-Setup-<version>-build.<N>.exe` : installation par utilisateur dans `%LOCALAPPDATA%\Programs\DFWGHub`, sans droits administrateur. Propose un raccourci Bureau (coché) et le lancement au démarrage de session (décoché par défaut). Ajoute une entrée « Applications » et un désinstalleur ; la désinstallation laisse la configuration intacte. Refuse de s'installer ou de se désinstaller tant que DFWGHub tourne : le quitter d'abord depuis l'icône de notification.
+- **Installateur** `DFWGHub-Setup-<version>-build.<N>.exe` : installation par utilisateur dans `%LOCALAPPDATA%\Programs\DFWGHub`, sans droits administrateur. Propose un raccourci Bureau (coché) et le lancement au démarrage de session (décoché par défaut). Ajoute une entrée « Applications » et un désinstalleur ; la désinstallation laisse la configuration intacte. Arrête proprement une instance DFWGHub déjà active (et vérifie que l'exécutable est libre) avant d'installer ou de désinstaller.
 - **Exécutable portable** `DFWGHub-<version>-build.<N>-portable.exe` : le binaire seul, à lancer où l'on veut ; il crée sa configuration dans `%APPDATA%\DFWGHub\config.json`.
 
 Une fois DFWGHub installé (installateur ou portable), plus besoin de retélécharger l'installateur depuis GitHub à chaque fois : l'onglet **Mises à jour** de l'application télécharge et installe la nouvelle version à la place de l'actuelle (voir [Mises à jour intégrées](#mises-à-jour-intégrées)).

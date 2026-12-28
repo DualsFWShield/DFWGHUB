@@ -150,15 +150,15 @@ mod imp {
         Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu,
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IsIconic,
-        LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-        SetMenuDefaultItem, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED, IDI_APPLICATION,
-        LR_DEFAULTCOLOR,
+        AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreateIconIndirect,
+        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
+        IDI_APPLICATION, IsIconic, LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
+        MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SM_CXSMICON, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
+        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSEXW, WS_OVERLAPPED,
     };
 
     use super::{
@@ -169,6 +169,10 @@ mod imp {
     const TRAY_ICON_ID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_TRAY_UPDATE: u32 = WM_APP + 2;
+    /// Message envoyé par l'installateur / désinstallateur NSIS pour demander
+    /// un arrêt propre (la souris est rendue à son firmware avant la sortie).
+    /// Valeur contractuelle partagée avec `installer/DFWGHub.nsi` : `0x8003`.
+    pub(super) const WM_TRAY_QUIT: u32 = WM_APP + 3;
     const MENU_OPEN: u32 = 1;
     const MENU_TOGGLE: u32 = 2;
     const MENU_QUIT: u32 = 3;
@@ -587,6 +591,10 @@ mod imp {
                 update_icon(hwnd);
                 0
             }
+            WM_TRAY_QUIT => {
+                push_event(TrayEvent::Quit);
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
@@ -655,6 +663,10 @@ mod imp {
                 let _ = reply.send(Err(format!("création de la fenêtre de notification : {err}")));
                 return;
             }
+
+            // Autorise une demande d'arrêt propre depuis un installateur non élevé
+            // même quand DFWGHub tourne en administrateur (UIPI).
+            ChangeWindowMessageFilterEx(hwnd, WM_TRAY_QUIT, MSGFLT_ALLOW, null_mut());
 
             if !add_icon(hwnd) {
                 let _ = reply.send(Err(
@@ -798,6 +810,12 @@ mod tests {
         // Sans icône active (cas des tests), fermer la fenêtre quitte le processus.
         assert!(!is_active());
         assert!(!should_stay_in_tray());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tray_quit_message_matches_installer_contract() {
+        assert_eq!(imp::WM_TRAY_QUIT, 0x8003);
     }
 
     #[test]
