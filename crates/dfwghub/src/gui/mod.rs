@@ -75,30 +75,79 @@ enum SliderKind {
     ProfileThreshold,
 }
 
-/// Lance l'interface graphique : moteur (démo ou matériel) + hooks Windows.
-pub fn run(demo: bool) -> Result<(), String> {
-    // Après une mise à jour intégrée, efface l'ancien exécutable renommé.
-    crate::update::cleanup_leftover();
-    let config = model::load_config();
-    let engine = crate::engine::spawn(demo, config.clone());
-    let platform_handle =
-        platform::start(engine.tx.clone(), engine.routing.clone(), engine.shared.clone());
-    // L'icône de notification est indépendante de la fenêtre : même masquée,
-    // l'application continue de piloter la souris et ses remappings.
-    let tray_error = crate::tray::start(config.routing_enabled).err();
-    let open_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let error_slot = Rc::clone(&open_error);
-    // Copie conservée hors de la closure pour rendre la souris à la sortie.
-    let engine_for_shutdown = engine.clone();
+/// État conservé hors de la fenêtre : le moteur et la surveillance souris
+/// continuent de tourner quand la fenêtre est détruite dans la zone de
+/// notification, et l'interface est reconstruite à la demande.
+struct UiMemory {
+    weak: Option<WeakEntity<GHubApp>>,
+    tab: Option<Tab>,
+    device_idx: usize,
+    profile_name: Option<String>,
+    bounds: Option<WindowBounds>,
+    trim_pending: bool,
+}
 
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
-    app.run(move |cx| {
-        gpui_kit::init(cx);
-        theme::init(cx);
-        cx.set_app_identity("dev.dfw.dfwghub", "DFWGHub");
-        let bounds = Bounds::centered(None, size(px(1180.), px(820.)), cx);
+struct RuntimeInner {
+    engine: EngineHandle,
+    _platform: PlatformHandle,
+    demo: bool,
+    tray_error: Option<String>,
+    ui: RefCell<UiMemory>,
+}
+
+#[derive(Clone)]
+struct Runtime(Rc<RuntimeInner>);
+
+impl Runtime {
+    fn new(
+        engine: EngineHandle,
+        platform_handle: PlatformHandle,
+        demo: bool,
+        tray_error: Option<String>,
+    ) -> Self {
+        Self(Rc::new(RuntimeInner {
+            engine,
+            _platform: platform_handle,
+            demo,
+            tray_error,
+            ui: RefCell::new(UiMemory {
+                weak: None,
+                tab: None,
+                device_idx: 0,
+                profile_name: None,
+                bounds: None,
+                trim_pending: false,
+            }),
+        }))
+    }
+
+    fn live_app(&self) -> Option<Entity<GHubApp>> {
+        self.0.ui.borrow().weak.as_ref().and_then(|weak| weak.upgrade())
+    }
+
+    fn remember_bounds(&self, bounds: WindowBounds) {
+        self.0.ui.borrow_mut().bounds = Some(bounds);
+    }
+
+    fn mark_pending_trim(&self) {
+        self.0.ui.borrow_mut().trim_pending = true;
+    }
+
+    /// Ouvre la fenêtre GPUI (ou la ramène au premier plan si elle existe
+    /// déjà). Sans fenêtre, l'application reste vivante pour le tray et le
+    /// moteur.
+    fn open_window(&self, cx: &mut App) -> Result<(), String> {
+        if let Some(entity) = self.live_app() {
+            crate::tray::show_main_window();
+            entity.update(cx, |_, cx| cx.notify());
+            return Ok(());
+        }
+        let remembered_bounds = self.0.ui.borrow().bounds;
+        let bounds = remembered_bounds.unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(820.)), cx))
+        });
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             window_min_size: Some(size(px(980.), px(660.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("DFWGHub".into()),
@@ -106,34 +155,172 @@ pub fn run(demo: bool) -> Result<(), String> {
             }),
             ..Default::default()
         };
-        let engine_for_window = engine.clone();
-        let error_for_window = Rc::clone(&error_slot);
-        if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+        let runtime_window = self.clone();
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             crate::tray::set_main_window(crate::tray::hwnd_of(window));
-            // Le bouton Fermer de la barre de titre masque la fenêtre dans la
-            // zone de notification ; seul le menu de l'icône quitte vraiment.
-            window.on_window_should_close(cx, |_window, _cx| {
-                crate::tray::handle_close_request()
+            let runtime_close = runtime_window.clone();
+            // Le bouton Fermer de la barre de titre détruit la fenêtre pour
+            // libérer son rendu (DirectX, polices, caches GPUI) ; le processus,
+            // l'icône et les remappings restent actifs. Seul le menu de
+            // l'icône « Quitter » arrête vraiment DFWGHub.
+            window.on_window_should_close(cx, move |window, cx| {
+                runtime_close.remember_bounds(window.window_bounds());
+                if crate::tray::should_stay_in_tray() {
+                    crate::tray::set_main_window(0);
+                    runtime_close.mark_pending_trim();
+                } else {
+                    cx.quit();
+                }
+                // GPUI ferme la fenêtre lui-même (Drop de PlatformWindow ->
+                // RevokeDragDrop puis DestroyWindow) au lieu de laisser
+                // DefWindowProc détruire le HWND tout de suite : sinon
+                // RevokeDragDrop échoue sur un HWND déjà détruit, le drop
+                // target OLE garde son Rc<WindowsWindowInner> et le moteur
+                // DirectX fuit (~42 Mo) à chaque fermeture/réouverture.
+                window.remove_window();
+                false
             });
-            cx.new(|cx| {
-                match GHubApp::new(
-                    cx,
-                    engine_for_window,
-                    platform_handle,
-                    config,
-                    demo,
-                    tray_error,
-                ) {
-                    Ok(app) => app,
-                    Err(message) => {
-                        *error_for_window.borrow_mut() = Some(message);
-                        GHubApp::failed(demo)
+            let runtime_app = runtime_window.clone();
+            let config = model::load_config();
+            cx.new(|cx| match GHubApp::new(cx, runtime_app.clone(), config) {
+                Ok(app) => app,
+                Err(message) => GHubApp::failed(runtime_app, Some(message)),
+            })
+        });
+        match opened {
+            Ok((_window, entity)) => {
+                self.0.ui.borrow_mut().weak = Some(entity.downgrade());
+                crate::tray::show_main_window();
+                Ok(())
+            }
+            Err(err) => Err(format!("ouverture de la fenêtre : {err}")),
+        }
+    }
+
+    /// Tâche périodique unique (indépendante de la fenêtre) : batterie en
+    /// direct sur l'icône, événements du tray, mise à jour et nettoyage de la
+    /// mémoire une fois la fenêtre détruite.
+    fn tick(&self, cx: &mut AsyncApp) -> bool {
+        let preferred = self.0.ui.borrow().device_idx;
+        let battery = {
+            let shared = self.0.engine.shared.lock().unwrap();
+            crate::tray::pick_battery(&shared.snapshots, preferred)
+        };
+        match battery {
+            Some((percent, charging)) => crate::tray::set_battery(Some(percent), charging),
+            None => crate::tray::set_battery(None, false),
+        }
+
+        let trim = {
+            let mut ui = self.0.ui.borrow_mut();
+            if ui.trim_pending && ui.weak.as_ref().and_then(|weak| weak.upgrade()).is_none() {
+                ui.trim_pending = false;
+                ui.weak = None;
+                true
+            } else {
+                false
+            }
+        };
+        if trim {
+            platform::trim_working_set();
+        }
+
+        if matches!(update::status(), UpdateStatus::Restarting) {
+            crate::tray::begin_quit();
+            let _ = cx.update(|cx| cx.quit());
+            return false;
+        }
+
+        while let Some(event) = crate::tray::next_event() {
+            match event {
+                crate::tray::TrayEvent::Open => {
+                    if let Err(err) = cx.update(|cx| self.open_window(cx)) {
+                        self.0.engine.send(Command::HostNotice {
+                            level: LogLevel::Warn,
+                            message: format!("Réouverture de la fenêtre impossible : {err}"),
+                        });
                     }
                 }
-            })
-        }) {
-            *error_slot.borrow_mut() = Some(format!("ouverture de la fenêtre : {err}"));
+                crate::tray::TrayEvent::ToggleRemap => self.toggle_remap(cx),
+                crate::tray::TrayEvent::Quit => {
+                    crate::tray::begin_quit();
+                    let _ = cx.update(|cx| cx.quit());
+                    return false;
+                }
+            }
         }
+        true
+    }
+
+    /// Bascule « Pause / Reprendre les remappings » demandée par l'icône :
+    /// via l'interface si la fenêtre existe, sinon directement sur la
+    /// configuration enregistrée et le moteur.
+    fn toggle_remap(&self, cx: &mut AsyncApp) {
+        if let Some(entity) = self.live_app() {
+            cx.update(|cx| {
+                entity.update(cx, |app, cx| {
+                    let enabled = !app.config.routing_enabled;
+                    app.set_routing_enabled(enabled, cx);
+                    cx.notify();
+                });
+            });
+            return;
+        }
+        let mut config = model::load_config();
+        config.routing_enabled = !config.routing_enabled;
+        config.normalize();
+        if let Err(err) = model::save_config(&config) {
+            self.0.engine.send(Command::HostNotice {
+                level: LogLevel::Warn,
+                message: format!("Sauvegarde impossible : {err}"),
+            });
+            return;
+        }
+        self.0
+            .engine
+            .send(Command::UpdateConfig(Box::new(config.clone())));
+        crate::tray::set_state(config.routing_enabled);
+    }
+}
+
+/// Lance l'interface graphique : moteur (démo ou matériel) + hooks Windows.
+pub fn run(demo: bool) -> Result<(), String> {
+    // Après une mise à jour intégrée, efface l'ancien exécutable renommé.
+    crate::update::cleanup_leftover();
+    let config = model::load_config();
+    update::check_async(config.update_repo.as_deref());
+    let engine = crate::engine::spawn(demo, config.clone());
+    let platform_handle =
+        platform::start(engine.tx.clone(), engine.routing.clone(), engine.shared.clone());
+    // L'icône de notification est indépendante de la fenêtre : même détruite,
+    // l'application continue de piloter la souris et ses remappings.
+    let tray_error = crate::tray::start(config.routing_enabled).err();
+    let open_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let error_slot = Rc::clone(&open_error);
+    // Copie conservée hors de la closure pour rendre la souris à la sortie.
+    let engine_for_shutdown = engine.clone();
+    let runtime = Runtime::new(engine, platform_handle, demo, tray_error);
+
+    let app = gpui_kit::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_assets(gpui_kit::assets::AllAssets);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        theme::init(cx);
+        cx.set_app_identity("dev.dfw.dfwghub", "DFWGHub");
+        if let Err(err) = runtime.open_window(cx) {
+            *error_slot.borrow_mut() = Some(err);
+        }
+        let runtime_for_poll = runtime.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if !runtime_for_poll.tick(cx) {
+                    break;
+                }
+            }
+        })
+        .detach();
     });
 
     // Quelle que soit la façon dont l'interface s'arrête, le moteur doit
@@ -149,7 +336,7 @@ pub fn run(demo: bool) -> Result<(), String> {
 
 pub struct GHubApp {
     engine: EngineHandle,
-    _platform: PlatformHandle,
+    runtime: Runtime,
     demo: bool,
     config: Config,
     tab: Tab,
@@ -195,14 +382,18 @@ pub struct GHubApp {
 impl GHubApp {
     fn new(
         cx: &mut Context<Self>,
-        engine: EngineHandle,
-        platform_handle: PlatformHandle,
+        runtime: Runtime,
         mut config: Config,
-        demo: bool,
-        tray_error: Option<String>,
     ) -> Result<Self, String> {
         config.normalize();
-        let profile_name = config.active_profile.clone();
+        let memory = runtime.0.ui.borrow();
+        let tab = memory.tab.unwrap_or(Tab::Devices);
+        let device_idx = memory.device_idx;
+        let remembered_profile = memory.profile_name.clone();
+        drop(memory);
+        let profile_name = remembered_profile
+            .filter(|name| config.profile(name).is_some())
+            .unwrap_or_else(|| config.active_profile.clone());
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -218,18 +409,18 @@ impl GHubApp {
             }
         })
         .detach();
-        // Vérification automatique au démarrage si un dépôt est configuré
-        // (sans dépôt : simple passage à l'état « non configuré », sans réseau).
-        update::check_async(config.update_repo.as_deref());
         let update_repo_edit = config.update_repo.clone().unwrap_or_default();
+        let engine = runtime.0.engine.clone();
+        let demo = runtime.0.demo;
+        let tray_error = runtime.0.tray_error.clone();
         Ok(Self {
             engine,
-            _platform: platform_handle,
+            runtime,
             demo,
             config,
-            tab: Tab::Devices,
+            tab,
             dark: true,
-            device_idx: 0,
+            device_idx,
             notice: tray_error.map(|err| {
                 format!(
                     "Zone de notification indisponible ({err}) : la fermeture de la fenêtre quittera DFWGHub."
@@ -266,21 +457,22 @@ impl GHubApp {
     }
 
     /// Application de secours si la construction initiale a échoué.
-    fn failed(demo: bool) -> Self {
-        let engine = crate::engine::spawn(true, Config::default());
-        let platform_handle =
-            platform::start(engine.tx.clone(), engine.routing.clone(), engine.shared.clone());
+    fn failed(runtime: Runtime, message: Option<String>) -> Self {
         let mut config = Config::default();
         config.normalize();
+        let engine = runtime.0.engine.clone();
+        let demo = runtime.0.demo;
         Self {
             engine,
-            _platform: platform_handle,
+            runtime,
             demo,
             config,
             tab: Tab::Log,
             dark: true,
             device_idx: 0,
-            notice: Some("L'interface n'a pas pu démarrer correctement.".to_string()),
+            notice: Some(
+                message.unwrap_or_else(|| "L'interface n'a pas pu démarrer correctement.".to_string()),
+            ),
             inputs: HashMap::new(),
             _subs: Vec::new(),
             dpi_slider: None,
@@ -340,12 +532,14 @@ impl GHubApp {
     fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.notice = None;
+        self.runtime.0.ui.borrow_mut().tab = Some(tab);
         cx.notify();
     }
 
     fn select_device(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.device_idx != index {
             self.device_idx = index;
+            self.runtime.0.ui.borrow_mut().device_idx = index;
             self.rgb_setting = None;
             self.rgb_hex_edit.clear();
             self.dpi_edit_key.clear();
@@ -898,46 +1092,17 @@ impl GHubApp {
         }
     }
 
-    /// Traite les actions demandées depuis l'icône de notification (menus
-    /// Ouvrir / Pause des remappings / Quitter).
+    /// Suit l'état de la mise à jour intégrée pendant que la fenêtre est
+    /// ouverte (la batterie, les événements du tray et le nettoyage mémoire
+    /// sont gérés par la tâche `Runtime`, qui survit à la fermeture de la
+    /// fenêtre).
     fn poll_tray(&mut self, cx: &mut Context<Self>) {
-        // Batterie en direct sur l'icône de notification (pastille + pourcentage).
-        let battery = {
-            let shared = self.engine.snapshot_shared();
-            crate::tray::pick_battery(&shared.snapshots, self.device_idx)
-        };
-        match battery {
-            Some((percent, charging)) => crate::tray::set_battery(Some(percent), charging),
-            None => crate::tray::set_battery(None, false),
-        }
-
-        // Mise à jour intégrée : suit l'état du thread de vérification ou de
-        // téléchargement ; quand la nouvelle version est lancée, on quitte.
         let status = update::status();
         if status != self.update_status {
             self.update_status = status;
             if matches!(self.update_status, UpdateStatus::Restarting) {
                 crate::tray::begin_quit();
                 cx.quit();
-                return;
-            }
-        }
-
-        while let Some(event) = crate::tray::next_event() {
-            match event {
-                crate::tray::TrayEvent::Open => {
-                    crate::tray::show_main_window();
-                    cx.notify();
-                }
-                crate::tray::TrayEvent::ToggleRemap => {
-                    let enabled = !self.config.routing_enabled;
-                    self.set_routing_enabled(enabled, cx);
-                }
-                crate::tray::TrayEvent::Quit => {
-                    crate::tray::begin_quit();
-                    cx.quit();
-                    return;
-                }
             }
         }
     }
@@ -948,6 +1113,7 @@ impl GHubApp {
             self.profile_rename_key.clear();
             self.step_sync_sig.clear();
         }
+        self.runtime.0.ui.borrow_mut().profile_name = Some(self.profile_name.clone());
         cx.notify();
     }
 

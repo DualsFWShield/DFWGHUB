@@ -7,13 +7,13 @@
 ## En bref
 
 - **Binaire unique** : `DFWGHub.exe` release = **20,5 Mo** (21 497 856 octets) contre **648 Mo** pour G HUB dans `C:\Program Files\LGHUB` et **1,5 Go** de données dans `C:\ProgramData\LGHUB` sur ce poste.
-- **Mémoire** : environ **62 Mo** de mémoire de travail en mode démo, fenêtre ouverte (build release, mesure `Get-Process` après 10 à 15 s de fonctionnement).
+- **Mémoire** : en mode démo (build release, mesure `Get-Process`) : ~68 Mo d'ensemble de travail fenêtre ouverte au premier lancement, ~28–30 Mo après réouverture, et **~2–3 Mo fenêtre fermée dans la zone de notification** (fenêtre GPUI détruite, seuls le moteur, les hooks et l'icône restent). La mémoire privée validée reste ~100–145 Mo (ressources GPUI/DirectX partagées) : ce sont bien ~3 Mo de mémoire de travail, pas 3 Mo de mémoire privée.
 - **Aucune dépendance Electron / Chromium** : rendu natif GPUI (`gpui-pre`), présentation inspirée d'OpenLogi.
 - **Les 11 boutons physiques du G502 X PLUS sont remappables**, y compris les deux palettes latérales et les trois boutons G7/G8/G9 — plus aucun bouton « firmware uniquement » quand le remap universel est actif.
 - **Aucune fenêtre de console** : `DFWGHub.exe` est une application fenêtrée (sous-système GUI) ; lancé depuis l'Explorateur ou l'installateur, il n'ouvre que son interface. Les sous-commandes CLI se rattachent à la console parente pour afficher leurs résultats.
-- **Vit dans la zone de notification** : fermer la fenêtre laisse DFWGHub tourner ; l'icône affiche en direct le pourcentage de batterie de la souris ; le menu de l'icône permet d'ouvrir, de mettre les remappings en pause ou de quitter proprement (la souris est rendue à son firmware).
+- **Vit dans la zone de notification** : fermer la fenêtre détruit son rendu GPUI (la mémoire résidente retombe à ~3 Mo) tout en laissant le moteur, les remappings et l'icône actifs ; un clic la recrée dans son dernier état (onglet, appareil, profil, position). L'icône affiche en direct le pourcentage de batterie de la souris ; son menu permet d'ouvrir, de mettre les remappings en pause ou de quitter proprement (la souris est rendue à son firmware).
 - **Se met à jour toute seule** : l'onglet « Mises à jour » interroge la dernière release GitHub, télécharge l'exécutable portable et remplace la version en cours, puis redémarre DFWGHub.
-- **58 tests automatisés** (27 pour la bibliothèque `logi-hid`, 31 pour `DFWGHub` dont 3 ignorés par défaut : un outil d'aperçu graphique et deux tests réseau réels).
+- **62 tests automatisés** (27 pour la bibliothèque `logi-hid`, 35 pour `DFWGHub` dont 3 ignorés par défaut : un outil d'aperçu graphique et deux tests réseau réels) — 59 passent par défaut.
 - **Deux briques** : une bibliothèque HID++ 2.0 réutilisable (`crates/logi-hid`) et l'application (`crates/dfwghub`), pilotable en GUI ou en CLI.
 
 ## Installation
@@ -53,9 +53,9 @@ Captures prises en mode démo (`--demo`) : le périphérique affiché est simul�
 | Valorant / Vanguard | **Non testable ici** | Le pavé G → Ctrl passe par l'espion puis SendInput (comme G HUB) ; aucun risque de bannissement ne peut être garanti, comportement en jeu à vérifier |
 | Restauration à la sortie (pause, Quitter, Ctrl+C) | Vérifié sur simulateur + relecture réelle | Mappage usine et mode d'origine relus après arrêt du moteur ; test automatisé dédié |
 | Interface graphique GPUI (7 onglets) | Vérifiée en démo | Chaque onglet ouvert et capturé ; interactions souris/clavier testées par automatisation |
-| Batterie sur l'icône de notification | Rendue et testée, pas encore vue sur la vraie souris | Pastille arrondie colorée et chiffres blancs dessinés par GDI, relus sur planche d'aperçu en 16, 24 et 32 px ; couleurs, info-bulle et choix du pourcentage couverts par des tests ; le polling (20 s) et l'affichage réel dépendent de la lecture batterie du matériel |
+| Batterie sur l'icône de notification | Rendue et testée, pas encore vue sur la vraie souris | Pastille arrondie colorée et chiffres blancs dessinés par GDI, centrés au pixel près (boîte d'encre réelle mesurée, suréchantillonnage bilinéaire) et relus sur planche d'aperçu en 16 à 48 px ; couleurs, info-bulle et choix du pourcentage couverts par des tests ; le polling (20 s) et l'affichage réel dépendent de la lecture batterie du matériel |
 | Mise à jour intégrée | Logique testée, API GitHub interrogée en réel | Normalisation du dépôt, comparaison des builds, choix de la pièce jointe portable, appel WinHTTP réel et message d'erreur 404 vérifiés ; le cycle complet téléchargement → remplacement → redémarrage attend une release publiée contenant `DFWGHub-…-portable.exe` |
-| Zone de notification (icône, menu, pause, quitter) | Vérifiée en démo sous Windows 11 | Fermeture → fenêtre masquée, processus vivant ; clic → réouverture ; Pause/Reprendre persistant ; Quitter → code 0, icône retirée |
+| Zone de notification (icône, menu, pause, quitter) | Vérifiée en démo sous Windows 11 | Fermeture → fenêtre détruite (working set ~3 Mo), processus, moteur et icône vivants ; clic → fenêtre recréée dans son dernier état, sans fuite mémoire sur 6 cycles fermer/rouvrir (privée stable ~145 Mo ouverte / ~105 Mo fermée) ; Pause/Reprendre persistant ; Quitter → code 0, icône retirée |
 | Éclairage RGB (0x8071) | Expérimental | Séquence reprise de Solaar, non observée en vrai sur le matériel |
 | Macros clavier | Simulateur uniquement | Envoi de touches synthétiques (Windows) ; non validées avec l'application réelle |
 | Bascule par application | Simulateur + logique testée | Détection de la fenêtre au premier plan et bascule couvertes par les tests |
@@ -116,9 +116,9 @@ Notes :
 
 ## Zone de notification
 
-- Fermer la fenêtre (croix) **masque** DFWGHub : il continue de tourner dans la zone de notification. Aucune fenêtre de console n'accompagne l'application.
+- Fermer la fenêtre (croix) **détruit la fenêtre GPUI** pour libérer son rendu et sa mémoire (working set ~2–3 Mo) : le processus, le moteur, les remappings et l'icône restent actifs. Un clic sur l'icône recrée la fenêtre et restaure le dernier onglet, l'appareil, le profil et la position. Aucune fenêtre de console n'accompagne l'application.
 - **Batterie en direct sur l'icône** : dès qu'un pourcentage est connu pour la souris, l'icône devient une pastille arrondie portant le pourcentage en chiffres blancs — verte en charge, rouge à 15 % ou moins, orange à 30 % ou moins, bleue au-delà. La batterie est relue toutes les 20 s ; si la souris est en veille profonde et ne répond pas, le dernier pourcentage connu reste affiché. L'info-bulle indique par exemple « DFWGHub — batterie 44 % (en charge) — remappings actifs ».
-- Clic gauche sur l'icône : réaffiche la fenêtre. Clic droit : menu **Ouvrir DFWGHub**, **Mettre les remappings en pause / Reprendre les remappings**, **Quitter**.
+- Clic gauche sur l'icône : rouvre la fenêtre (ou la ramène au premier plan si elle existe déjà). Clic droit : menu **Ouvrir DFWGHub**, **Mettre les remappings en pause / Reprendre les remappings**, **Quitter**.
 - **Quitter** arrête proprement le moteur : le remap universel est désactivé et la souris est rendue à son firmware avant la sortie du processus (attente bornée à 6 s si la souris ne répond plus).
 - `DFWGHub run` en console se termine de la même façon sur Ctrl+C / Ctrl+Arrêt.
 - Windows 11 range les nouvelles icônes dans le tiroir « afficher les icônes cachées » : y épingler DFWGHub si vous voulez l'icône en permanence sur la barre des tâches.

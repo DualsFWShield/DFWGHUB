@@ -82,6 +82,14 @@ pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
     imp::wait_for_process_exit(pid, timeout)
 }
 
+/// Demande à Windows de retirer de la mémoire physique les pages du processus
+/// qui ne sont plus actives (working set) : utilisé une fois la fenêtre GPUI
+/// détruite pour que le processus discret dans la zone de notification
+/// n'occupe presque plus de RAM résidente.
+pub fn trim_working_set() {
+    imp::trim_working_set()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
@@ -582,6 +590,13 @@ mod imp {
     }
 
     /// Attend la fin du processus `pid` (au plus `timeout`).
+    pub(super) fn trim_working_set() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        unsafe {
+            SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
     pub(super) fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
         const WAIT_OBJECT_0: u32 = 0;
         // Droit d'attente sur un processus (windows-sys 0.61 ne l'expose pas).
@@ -732,6 +747,8 @@ mod imp {
     pub(super) fn wait_for_process_exit(_pid: u32, _timeout: std::time::Duration) -> bool {
         true
     }
+
+    pub(super) fn trim_working_set() {}
 }
 
 pub use imp::PlatformHandle;

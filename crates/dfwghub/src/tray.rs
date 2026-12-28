@@ -113,14 +113,10 @@ pub fn set_main_window(hwnd: isize) {
     MAIN_HWND.store(hwnd, Ordering::SeqCst);
 }
 
-/// Fermeture demandée par l'utilisateur : masquer dans la zone de notification,
-/// sauf si l'application quitte realmente ou si l'icône n'est pas disponible.
-pub fn handle_close_request() -> bool {
-    if is_quitting() || !is_active() {
-        return true;
-    }
-    hide_main_window();
-    false
+/// Vrai si fermer la fenêtre doit laisser DFWGHub dans la zone de
+/// notification (icône installée et application en cours d'utilisation).
+pub fn should_stay_in_tray() -> bool {
+    !is_quitting() && is_active()
 }
 
 /// Quitte réellement : retire l'icône et ferme la fenêtre de notification.
@@ -158,7 +154,7 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IsIconic,
         LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SW_SHOW, SetForegroundWindow,
         SetMenuDefaultItem, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
         TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED, IDI_APPLICATION,
@@ -738,15 +734,6 @@ mod imp {
         }
     }
 
-    pub fn hide_main_window() {
-        let hwnd = MAIN_HWND.load(Ordering::SeqCst) as HWND;
-        if !hwnd.is_null() {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-        }
-    }
-
     pub fn show_main_window() {
         let hwnd = MAIN_HWND.load(Ordering::SeqCst) as HWND;
         if hwnd.is_null() {
@@ -793,8 +780,6 @@ mod imp {
         0
     }
 
-    pub fn hide_main_window() {}
-
     pub fn show_main_window() {}
 
     pub fn close_tray_window() {
@@ -802,17 +787,17 @@ mod imp {
     }
 }
 
-pub use imp::{hide_main_window, hwnd_of, set_battery, set_state, show_main_window, start};
+pub use imp::{hwnd_of, set_battery, set_state, show_main_window, start};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn close_request_quits_when_no_tray_is_installed() {
-        // Sans icône active (cas des tests), la fermeture doit quitter normalement.
+    fn tray_is_not_used_when_no_icon_is_installed() {
+        // Sans icône active (cas des tests), fermer la fenêtre quitte le processus.
         assert!(!is_active());
-        assert!(handle_close_request());
+        assert!(!should_stay_in_tray());
     }
 
     #[test]
