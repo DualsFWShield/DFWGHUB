@@ -59,8 +59,9 @@ impl RgbApiHandle {
                 while !stop_worker.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
                             let _ = handle_connection(
                                 &mut stream,
                                 &engine,
@@ -185,6 +186,7 @@ fn read_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, &'static 
     let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
 
     let mut content_length = 0usize;
+    let mut expect_continue = false;
     let mut auth_token = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -197,6 +199,8 @@ fn read_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, &'static 
             if content_length > MAX_REQUEST_BYTES {
                 return Err((413, "corps de requête trop volumineux"));
             }
+        } else if key == "expect" && val.to_ascii_lowercase().contains("100-continue") {
+            expect_continue = true;
         } else if key == "x-dfwghub-token" {
             auth_token = Some(val.to_string());
         } else if key == "authorization" {
@@ -207,6 +211,10 @@ fn read_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, &'static 
     }
 
     let mut body = buf[body_start..].to_vec();
+    if expect_continue && content_length > 0 && body.len() < content_length {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
     while body.len() < content_length {
         let remaining = (content_length - body.len()).min(chunk.len());
         let n = stream
@@ -922,6 +930,44 @@ mod tests {
         let (code, _) =
             send_local_request(port, "DELETE", "/api/v1/rgb/presets/deploy", None, None).unwrap();
         assert_eq!(code, 404);
+
+        api.shutdown();
+        engine.shutdown();
+    }
+
+    #[test]
+    fn http_api_handles_expect_100_continue() {
+        let engine = test_engine();
+        let api = RgbApiHandle::start(engine.clone(), 0, None).unwrap();
+        let port = api.port;
+
+        let payload = r##"{"source":"ps51","label":"Test 100-continue"}"##;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let head = format!(
+            "POST /api/v1/rgb/preset/done HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let mut cont = [0u8; 25];
+        stream.read_exact(&mut cont).unwrap();
+        assert_eq!(&cont, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "resp={text}");
+        assert!(text.contains("\"ok\":true"), "resp={text}");
+        assert!(engine::wait_until(&engine, Duration::from_secs(5), |s| {
+            s.active_signal.as_ref().map(|a| a.id.as_str()) == Some("done")
+        }));
 
         api.shutdown();
         engine.shutdown();

@@ -55,8 +55,9 @@ its `description` fits the event better.
 
 ## 3. Invocation Examples
 
-PowerShell (always use `-TimeoutSec 2` and ignore failures):
+PowerShell (always use `-TimeoutSec 2`, disable `Expect100Continue` for PowerShell 5.1 compatibility, and ignore failures):
 ```powershell
+[Net.ServicePointManager]::Expect100Continue = $false
 try { Invoke-RestMethod -Method Post -Uri http://127.0.0.1:27150/api/v1/rgb/preset/attention -TimeoutSec 2 -ContentType 'application/json' -Body '{"source":"ai-agent","label":"Action requise"}' | Out-Null } catch {}
 try { Invoke-RestMethod -Method Delete -Uri http://127.0.0.1:27150/api/v1/rgb/signal -TimeoutSec 2 | Out-Null } catch {}
 ```
