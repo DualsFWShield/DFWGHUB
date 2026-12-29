@@ -86,14 +86,58 @@ pub fn relaunch_as_admin_async(
     rx
 }
 
+/// Applique les couleurs de l'interface à la barre de titre et à la bordure
+/// Windows (DWM). Sans effet hors Windows ou si `hwnd == 0`.
+pub fn apply_window_chrome(
+    hwnd: isize,
+    caption_rgb: (u8, u8, u8),
+    text_rgb: (u8, u8, u8),
+    border_rgb: (u8, u8, u8),
+) {
+    imp::apply_window_chrome(hwnd, caption_rgb, text_rgb, border_rgb);
+}
+
 /// Vrai si la tâche planifiée officielle `DFWGHub` (démarrage admin sans UAC)
 /// est actuellement enregistrée.
 pub fn is_admin_startup_installed() -> bool {
     imp::is_admin_startup_installed()
 }
 
+/// Vrai si l'entrée `HKCU\...\Run\DFWGHub` visible dans Paramètres Windows →
+/// Applications de démarrage existe.
+pub fn is_run_startup_entry_installed() -> bool {
+    imp::is_run_startup_entry_installed()
+}
+
+/// Vrai si Windows autorise le démarrage automatique de `DFWGHub` (non
+/// désactivé dans Paramètres Windows / Gestionnaire des tâches).
+pub fn is_startup_approved_enabled() -> bool {
+    imp::is_startup_approved_enabled()
+}
+
+/// Vrai si la tâche planifiée admin est présente ET non désactivée dans
+/// Paramètres Windows → Applications de démarrage.
+pub fn is_admin_startup_active() -> bool {
+    is_admin_startup_installed() && is_startup_approved_enabled()
+}
+
+/// Convertit `(r, g, b)` en `COLORREF` Win32 (`0x00BBGGRR`).
+fn colorref((r, g, b): (u8, u8, u8)) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Décode le premier octet de `StartupApproved\Run\<App>` : pair = activé,
+/// impair = désactivé dans Paramètres Windows / Gestionnaire des tâches.
+fn parse_startup_approved_bytes(bytes: Option<&[u8]>) -> bool {
+    match bytes.and_then(|b| b.first().copied()) {
+        Some(flag) => flag % 2 == 0,
+        None => true,
+    }
+}
+
 /// Enregistre la tâche planifiée officielle `DFWGHub` (`HighestAvailable` à
-/// l'ouverture de session). Nécessite que DFWGHub s'exécute déjà en admin.
+/// l'ouverture de session) et l'entrée visible dans Applications de démarrage.
+/// Nécessite que DFWGHub s'exécute déjà en admin.
 pub fn install_admin_startup() -> Result<(), String> {
     imp::install_admin_startup()
 }
@@ -121,9 +165,18 @@ fn xml_escape(input: &str) -> String {
 
 /// Génère le XML Task Scheduler 1.2 pour lancer DFWGHub en administrateur
 /// (`HighestAvailable`) à l'ouverture de session sans invite UAC répétée.
-fn build_admin_task_xml(exe_path: &str, work_dir: &str, user_id: Option<&str>) -> String {
+fn build_admin_task_xml(
+    exe_path: &str,
+    work_dir: &str,
+    user_id: Option<&str>,
+    arguments: Option<&str>,
+) -> String {
     let user_xml = match user_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(user) => format!("<UserId>{}</UserId>", xml_escape(user)),
+        None => String::new(),
+    };
+    let args_xml = match arguments.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(args) => format!("\n      <Arguments>{}</Arguments>", xml_escape(args)),
         None => String::new(),
     };
     format!(
@@ -156,11 +209,11 @@ fn build_admin_task_xml(exe_path: &str, work_dir: &str, user_id: Option<&str>) -
     <Enabled>true</Enabled>
     <Hidden>false</Hidden>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{exe}</Command>
+      <Command>{exe}</Command>{args_xml}
       <WorkingDirectory>{dir}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -168,6 +221,7 @@ fn build_admin_task_xml(exe_path: &str, work_dir: &str, user_id: Option<&str>) -
 "#,
         user_xml = user_xml,
         exe = xml_escape(exe_path),
+        args_xml = args_xml,
         dir = xml_escape(work_dir),
     )
 }
@@ -713,6 +767,223 @@ mod imp {
 
     const ADMIN_TASK_NAME: &str = "DFWGHub";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const STARTUP_APPROVED_RUN_SUBKEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    const RUN_VALUE_NAME: &str = "DFWGHub";
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dwattribute: u32,
+            pvattribute: *const core::ffi::c_void,
+            cbattribute: u32,
+        ) -> i32;
+    }
+
+    pub(super) fn apply_window_chrome(
+        hwnd: isize,
+        caption_rgb: (u8, u8, u8),
+        text_rgb: (u8, u8, u8),
+        border_rgb: (u8, u8, u8),
+    ) {
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_CAPTION_COLOR: u32 = 35;
+        const DWMWA_TEXT_COLOR: u32 = 36;
+        if hwnd == 0 {
+            return;
+        }
+        let hwnd = hwnd as HWND;
+        let dark: u32 = 1;
+        let caption = super::colorref(caption_rgb);
+        let text = super::colorref(text_rgb);
+        let border = super::colorref(border_rgb);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&caption as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                (&text as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    fn wide_str(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn is_run_startup_entry_installed() -> bool {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        };
+        unsafe {
+            let subkey = wide_str(RUN_SUBKEY);
+            let name = wide_str(RUN_VALUE_NAME);
+            let mut key: HKEY = null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key)
+                != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut kind: u32 = 0;
+            let mut size: u32 = 0;
+            let exists = RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                null(),
+                &mut kind,
+                null_mut(),
+                &mut size,
+            ) == ERROR_SUCCESS;
+            RegCloseKey(key);
+            exists
+        }
+    }
+
+    pub(super) fn is_startup_approved_enabled() -> bool {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, RegCloseKey, RegOpenKeyExW,
+            RegQueryValueExW,
+        };
+        unsafe {
+            let subkey = wide_str(STARTUP_APPROVED_RUN_SUBKEY);
+            let name = wide_str(RUN_VALUE_NAME);
+            let mut key: HKEY = null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key)
+                != ERROR_SUCCESS
+            {
+                return true;
+            }
+            let mut kind: u32 = 0;
+            let mut buf = [0u8; 16];
+            let mut size = buf.len() as u32;
+            let status = RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                null(),
+                &mut kind,
+                buf.as_mut_ptr(),
+                &mut size,
+            );
+            RegCloseKey(key);
+            if status == ERROR_SUCCESS && kind == REG_BINARY && size > 0 {
+                super::parse_startup_approved_bytes(Some(&buf[..size as usize]))
+            } else {
+                true
+            }
+        }
+    }
+
+    fn write_run_startup_entry(exe_str: &str) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+            RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+        };
+        unsafe {
+            // 1. Entrée HKCU\...\Run visible dans Paramètres → Applications → Démarrage
+            let run_subkey = wide_str(RUN_SUBKEY);
+            let value_name = wide_str(RUN_VALUE_NAME);
+            let cmd = wide_str(&format!("\"{exe_str}\" --startup-entry --minimized"));
+            let mut key: HKEY = null_mut();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                run_subkey.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null(),
+                &mut key,
+                null_mut(),
+            );
+            if status != ERROR_SUCCESS {
+                return Err(format!("ouverture de HKCU\\...\\Run impossible (code {status})"));
+            }
+            let write_status = RegSetValueExW(
+                key,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                cmd.as_ptr().cast(),
+                (cmd.len() * size_of::<u16>()) as u32,
+            );
+            RegCloseKey(key);
+            if write_status != ERROR_SUCCESS {
+                return Err(format!("écriture de HKCU\\...\\Run impossible (code {write_status})"));
+            }
+
+            // 2. Réactive StartupApproved\Run si l'app avait été désactivée auparavant
+            let approved_subkey = wide_str(STARTUP_APPROVED_RUN_SUBKEY);
+            let mut approved_key: HKEY = null_mut();
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                approved_subkey.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null(),
+                &mut approved_key,
+                null_mut(),
+            ) == ERROR_SUCCESS
+            {
+                let enabled_blob: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let _ = RegSetValueExW(
+                    approved_key,
+                    value_name.as_ptr(),
+                    0,
+                    REG_BINARY,
+                    enabled_blob.as_ptr(),
+                    enabled_blob.len() as u32,
+                );
+                RegCloseKey(approved_key);
+            }
+            Ok(())
+        }
+    }
+
+    fn delete_run_startup_entries() {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+        };
+        let value_name = wide_str(RUN_VALUE_NAME);
+        for subkey_str in [RUN_SUBKEY, STARTUP_APPROVED_RUN_SUBKEY] {
+            unsafe {
+                let subkey = wide_str(subkey_str);
+                let mut key: HKEY = null_mut();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key)
+                    == ERROR_SUCCESS
+                {
+                    let _ = RegDeleteValueW(key, value_name.as_ptr());
+                    RegCloseKey(key);
+                }
+            }
+        }
+    }
 
     fn schtasks_cmd() -> std::process::Command {
         use std::os::windows::process::CommandExt;
@@ -746,7 +1017,12 @@ mod imp {
             (_, Ok(user)) if !user.is_empty() => Some(user),
             _ => None,
         };
-        let xml = super::build_admin_task_xml(&exe_str, &work_dir, user_id.as_deref());
+        let xml = super::build_admin_task_xml(
+            &exe_str,
+            &work_dir,
+            user_id.as_deref(),
+            Some("--autostart --minimized"),
+        );
         let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
         utf16_bytes.extend_from_slice(&[0xFF, 0xFE]); // BOM UTF-16LE requis par schtasks /XML
         for unit in xml.encode_utf16() {
@@ -776,6 +1052,8 @@ mod imp {
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             return Err(format!("schtasks /Create a échoué : {detail}"));
         }
+        // Enregistre aussi l'entrée visible dans Applications de démarrage Windows.
+        write_run_startup_entry(&exe_str)?;
         // Évite un double lancement depuis l'ancien raccourci Démarrage non élevé.
         if let Ok(appdata) = std::env::var("APPDATA") {
             let shortcut = std::path::PathBuf::from(appdata)
@@ -797,6 +1075,7 @@ mod imp {
             .args(["/Delete", "/TN", ADMIN_TASK_NAME, "/F"])
             .output()
             .map_err(|err| format!("lancement de schtasks.exe : {err}"))?;
+        delete_run_startup_entries();
         if output.status.success() || !is_admin_startup_installed() {
             Ok(())
         } else {
@@ -960,8 +1239,24 @@ mod imp {
         Err("élévation disponible uniquement sous Windows".to_string())
     }
 
+    pub(super) fn apply_window_chrome(
+        _hwnd: isize,
+        _caption_rgb: (u8, u8, u8),
+        _text_rgb: (u8, u8, u8),
+        _border_rgb: (u8, u8, u8),
+    ) {
+    }
+
     pub(super) fn is_admin_startup_installed() -> bool {
         false
+    }
+
+    pub(super) fn is_run_startup_entry_installed() -> bool {
+        false
+    }
+
+    pub(super) fn is_startup_approved_enabled() -> bool {
+        true
     }
 
     pub(super) fn install_admin_startup() -> Result<(), String> {
@@ -991,22 +1286,42 @@ mod tests {
     }
 
     #[test]
+    fn colorref_uses_win32_bgr_order() {
+        assert_eq!(super::colorref((0x0b, 0x10, 0x18)), 0x0018_100b);
+        assert_eq!(super::colorref((0x4f, 0xd1, 0xe8)), 0x00e8_d14f);
+    }
+
+    #[test]
+    fn startup_approved_first_byte_parsing() {
+        assert!(super::parse_startup_approved_bytes(None));
+        assert!(super::parse_startup_approved_bytes(Some(&[])));
+        assert!(super::parse_startup_approved_bytes(Some(&[0x02, 0, 0, 0])));
+        assert!(super::parse_startup_approved_bytes(Some(&[0x06, 0, 0, 0])));
+        assert!(!super::parse_startup_approved_bytes(Some(&[0x01, 0, 0, 0])));
+        assert!(!super::parse_startup_approved_bytes(Some(&[0x03, 0, 0, 0])));
+    }
+
+    #[test]
     fn admin_task_xml_escapes_and_sets_highest_run_level() {
         let xml = super::build_admin_task_xml(
             r#"C:\Program Files\A & B\DFWGHub.exe"#,
             r#"C:\Program Files\A & B"#,
             Some(r#"PC\noah<test>"#),
+            Some("--autostart --minimized"),
         );
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<Command>C:\\Program Files\\A &amp; B\\DFWGHub.exe</Command>"));
+        assert!(xml.contains("<Arguments>--autostart --minimized</Arguments>"));
+        assert!(xml.contains("<Priority>4</Priority>"));
         assert!(xml.contains("<WorkingDirectory>C:\\Program Files\\A &amp; B</WorkingDirectory>"));
         assert!(xml.contains("<UserId>PC\\noah&lt;test&gt;</UserId>"));
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
 
-        let no_user = super::build_admin_task_xml(r#"C:\DFWGHub.exe"#, r#"C:\"#, None);
+        let no_user = super::build_admin_task_xml(r#"C:\DFWGHub.exe"#, r#"C:\"#, None, None);
         assert!(!no_user.contains("<UserId>"));
+        assert!(!no_user.contains("<Arguments>"));
     }
 }
 

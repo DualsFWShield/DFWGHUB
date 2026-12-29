@@ -154,12 +154,12 @@ mod imp {
         CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
         DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
         GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
-        LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE,
-        SW_SHOW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-        WS_OVERLAPPED,
+        KillTimer, LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
+        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
     };
 
     use super::{
@@ -180,7 +180,10 @@ mod imp {
     const MENU_OPEN: u32 = 1;
     const MENU_TOGGLE: u32 = 2;
     const MENU_QUIT: u32 = 3;
+    const TIMER_RETRY_ICON: usize = 1;
     const ERROR_CLASS_ALREADY_EXISTS: i32 = 1410;
+
+    static ICON_INSTALLED: super::AtomicBool = super::AtomicBool::new(false);
 
     /// Icône 32x32 au format DIB (BITMAPINFOHEADER + pixels BGRA + masque AND),
     /// embarquée pour rester indépendante de tout fichier externe.
@@ -592,7 +595,19 @@ mod imp {
                 0
             }
             WM_TRAY_UPDATE => {
-                update_icon(hwnd);
+                if ICON_INSTALLED.load(Ordering::SeqCst) {
+                    update_icon(hwnd);
+                } else if add_icon(hwnd) {
+                    ICON_INSTALLED.store(true, Ordering::SeqCst);
+                    KillTimer(hwnd, TIMER_RETRY_ICON);
+                }
+                0
+            }
+            WM_TIMER => {
+                if wparam == TIMER_RETRY_ICON && add_icon(hwnd) {
+                    ICON_INSTALLED.store(true, Ordering::SeqCst);
+                    KillTimer(hwnd, TIMER_RETRY_ICON);
+                }
                 0
             }
             WM_TRAY_QUIT => {
@@ -608,6 +623,8 @@ mod imp {
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, TIMER_RETRY_ICON);
+                ICON_INSTALLED.store(false, Ordering::SeqCst);
                 remove_icon(hwnd);
                 PostQuitMessage(0);
                 0
@@ -616,7 +633,10 @@ mod imp {
                 let taskbar = TASKBAR_CREATED.load(Ordering::SeqCst);
                 if taskbar != 0 && msg == taskbar {
                     // L'explorateur a redémarré : on réinstalle l'icône.
-                    add_icon(hwnd);
+                    if add_icon(hwnd) {
+                        ICON_INSTALLED.store(true, Ordering::SeqCst);
+                        KillTimer(hwnd, TIMER_RETRY_ICON);
+                    }
                     return 0;
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -677,12 +697,13 @@ mod imp {
             ChangeWindowMessageFilterEx(hwnd, WM_TRAY_QUIT, MSGFLT_ALLOW, null_mut());
             ChangeWindowMessageFilterEx(hwnd, WM_TRAY_OPEN, MSGFLT_ALLOW, null_mut());
 
-            if !add_icon(hwnd) {
-                let _ = reply.send(Err(
-                    "ajout de l'icône dans la zone de notification impossible".to_string(),
-                ));
-                DestroyWindow(hwnd);
-                return;
+            if add_icon(hwnd) {
+                ICON_INSTALLED.store(true, Ordering::SeqCst);
+            } else {
+                // Au démarrage très tôt de la session Windows, `explorer.exe`
+                // n'est pas toujours prêt : on réessaie sans bloquer le lancement.
+                ICON_INSTALLED.store(false, Ordering::SeqCst);
+                SetTimer(hwnd, TIMER_RETRY_ICON, 1000, None);
             }
 
             let taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
@@ -770,6 +791,12 @@ mod imp {
         }
     }
 
+    /// Vrai si une instance de DFWGHub tourne déjà (sans la réveiller).
+    pub fn is_instance_running() -> bool {
+        let class_name = wide("dfwghub-tray-window");
+        unsafe { !FindWindowW(class_name.as_ptr(), null()).is_null() }
+    }
+
     /// Réveille une instance déjà en cours d'exécution via `WM_TRAY_OPEN`.
     pub fn focus_existing_instance() -> bool {
         let class_name = wide("dfwghub-tray-window");
@@ -816,6 +843,10 @@ mod imp {
 
     pub fn show_main_window() {}
 
+    pub fn is_instance_running() -> bool {
+        false
+    }
+
     pub fn focus_existing_instance() -> bool {
         false
     }
@@ -825,7 +856,10 @@ mod imp {
     }
 }
 
-pub use imp::{focus_existing_instance, hwnd_of, set_battery, set_state, show_main_window, start};
+pub use imp::{
+    focus_existing_instance, hwnd_of, is_instance_running, set_battery, set_state,
+    show_main_window, start,
+};
 
 #[cfg(test)]
 mod tests {

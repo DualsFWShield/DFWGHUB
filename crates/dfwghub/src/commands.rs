@@ -27,12 +27,21 @@ pub struct Cli {
     /// Index du périphérique (voir « DFWGHub devices »)
     #[arg(long, global = true, default_value_t = 0)]
     pub device: usize,
+    /// Démarre directement dans la zone de notification (sans ouvrir de fenêtre)
+    #[arg(long, global = true)]
+    pub minimized: bool,
     /// Interne : attend la fin de ce processus avant de démarrer (relance UAC)
     #[arg(long, hide = true)]
     pub wait_pid: Option<u32>,
     /// Interne : active le démarrage administrateur sans UAC (tâche planifiée)
     #[arg(long, hide = true)]
     pub enable_admin_startup: bool,
+    /// Interne : lancement automatique depuis la tâche planifiée élevée
+    #[arg(long, hide = true)]
+    pub autostart: bool,
+    /// Interne : entrée visible dans Paramètres Windows → Applications de démarrage
+    #[arg(long, hide = true)]
+    pub startup_entry: bool,
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -227,6 +236,18 @@ pub fn main_entry() -> i32 {
     let cli = Cli::parse();
     match cli.command {
         None | Some(Commands::Gui) => {
+            let start_minimized = cli.minimized || cli.autostart || cli.startup_entry;
+            if cli.startup_entry
+                && !cli.demo
+                && (crate::tray::is_instance_running() || platform::is_admin_startup_installed())
+            {
+                // L'instance ou la tâche planifiée élevée `\DFWGHub` prend en charge le lancement.
+                return 0;
+            }
+            if cli.autostart && !cli.demo && !platform::is_startup_approved_enabled() {
+                // Respecte une désactivation dans Paramètres Windows → Démarrage.
+                return 0;
+            }
             // Relance en administrateur : l'ancienne instance doit d'abord
             // rendre la souris (fin de son moteur) avant de démarrer, pour ne
             // jamais avoir deux pilotes en même temps sur le périphérique.
@@ -234,15 +255,21 @@ pub fn main_entry() -> i32 {
                 if pid != 0 && pid != std::process::id() {
                     let _ = platform::wait_for_process_exit(pid, Duration::from_secs(20));
                 }
-            } else if !cli.demo && crate::tray::focus_existing_instance() {
-                return 0;
+            } else if !cli.demo {
+                if start_minimized {
+                    if crate::tray::is_instance_running() {
+                        return 0;
+                    }
+                } else if crate::tray::focus_existing_instance() {
+                    return 0;
+                }
             }
             if cli.enable_admin_startup && !cli.demo && platform::is_elevated() {
                 if let Err(err) = platform::install_admin_startup() {
                     eprintln!("DFWGHub : démarrage administrateur : {err}");
                 }
             }
-            match crate::gui::run(cli.demo) {
+            match crate::gui::run(cli.demo, start_minimized) {
                 Ok(()) => 0,
                 Err(err) => {
                     eprintln!("DFWGHub : {err}");
@@ -313,7 +340,7 @@ fn show_error_box(message: &str) {
 
 fn dispatch(demo: bool, index: usize, command: Commands) -> Result<(), String> {
     match command {
-        Commands::Gui => crate::gui::run(demo),
+        Commands::Gui => crate::gui::run(demo, false),
         Commands::Devices { json } => cmd_devices(demo, json),
         Commands::Info { json } => cmd_info(demo, index, json),
         Commands::Dpi { value, json } => cmd_dpi(demo, index, value, json),

@@ -159,7 +159,7 @@ Section "Raccourci sur le Bureau" SecDesktop
 SectionEnd
 
 Section /o "Lancer au démarrage de session" SecStartup
-  CreateShortCut "$SMSTARTUP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --startup-entry --minimized'
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -171,6 +171,8 @@ SectionEnd
 Section "Uninstall"
   Call un.EnsureNotRunning
   nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "${APP_NAME}" /F'
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${APP_NAME}"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_EXE}.old"
   Delete "$INSTDIR\LICENSE"

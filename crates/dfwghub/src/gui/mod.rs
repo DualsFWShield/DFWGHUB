@@ -87,7 +87,59 @@ struct UiMemory {
     device_idx: usize,
     profile_name: Option<String>,
     bounds: Option<WindowBounds>,
+    display_id: Option<DisplayId>,
+    ui_initialized: bool,
     trim_pending: bool,
+}
+
+fn sanitize_bounds(mut bounds: Bounds<Pixels>, visible: Bounds<Pixels>) -> Bounds<Pixels> {
+    let max_w = visible.size.width;
+    let max_h = visible.size.height;
+    let min_w = px(theme::MIN_WINDOW_W).min(max_w);
+    let min_h = px(theme::MIN_WINDOW_H).min(max_h);
+    bounds.size.width = bounds.size.width.max(min_w).min(max_w);
+    bounds.size.height = bounds.size.height.max(min_h).min(max_h);
+    let center = bounds.center();
+    let outside = center.x < visible.origin.x
+        || center.x > visible.origin.x + visible.size.width
+        || center.y < visible.origin.y
+        || center.y > visible.origin.y + visible.size.height
+        || bounds.origin.y < visible.origin.y;
+    if outside {
+        bounds = Bounds::centered_at(visible.center(), bounds.size);
+    }
+    bounds
+}
+
+fn resolve_window_placement(
+    remembered: Option<WindowBounds>,
+    remembered_display: Option<DisplayId>,
+    cx: &App,
+) -> (WindowBounds, Option<DisplayId>) {
+    let displays = cx.displays();
+    let chosen = remembered_display
+        .and_then(|id| displays.iter().find(|d| d.id() == id).cloned())
+        .or_else(|| cx.primary_display());
+    let resolved_display = chosen.as_ref().map(|d| d.id());
+    let Some(visible) = chosen.as_ref().map(|d| d.visible_bounds()) else {
+        let default_size = size(px(theme::DEFAULT_WINDOW_W), px(theme::DEFAULT_WINDOW_H));
+        return (
+            WindowBounds::Windowed(Bounds::centered(resolved_display, default_size, cx)),
+            resolved_display,
+        );
+    };
+    let default_size = size(px(theme::DEFAULT_WINDOW_W), px(theme::DEFAULT_WINDOW_H))
+        .min(&visible.size);
+    let resolved_bounds = match remembered {
+        Some(WindowBounds::Windowed(b)) => {
+            WindowBounds::Windowed(sanitize_bounds(b, visible))
+        }
+        Some(WindowBounds::Maximized(b)) => {
+            WindowBounds::Maximized(sanitize_bounds(b, visible))
+        }
+        _ => WindowBounds::Windowed(Bounds::centered_at(visible.center(), default_size)),
+    };
+    (resolved_bounds, resolved_display)
 }
 
 struct RuntimeInner {
@@ -119,6 +171,8 @@ impl Runtime {
                 device_idx: 0,
                 profile_name: None,
                 bounds: None,
+                display_id: None,
+                ui_initialized: false,
                 trim_pending: false,
             }),
         }))
@@ -128,8 +182,10 @@ impl Runtime {
         self.0.ui.borrow().weak.as_ref().and_then(|weak| weak.upgrade())
     }
 
-    fn remember_bounds(&self, bounds: WindowBounds) {
-        self.0.ui.borrow_mut().bounds = Some(bounds);
+    fn remember_window_geometry(&self, bounds: WindowBounds, display_id: Option<DisplayId>) {
+        let mut ui = self.0.ui.borrow_mut();
+        ui.bounds = Some(bounds);
+        ui.display_id = display_id;
     }
 
     fn mark_pending_trim(&self) {
@@ -145,13 +201,24 @@ impl Runtime {
             entity.update(cx, |_, cx| cx.notify());
             return Ok(());
         }
-        let remembered_bounds = self.0.ui.borrow().bounds;
-        let bounds = remembered_bounds.unwrap_or_else(|| {
-            WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(820.)), cx))
-        });
+        // Initialisation paresseuse de gpui-kit et du thème : un démarrage
+        // minimisé ne charge ni polices, ni thème, ni contexte DirectX tant
+        // que l'utilisateur n'ouvre pas la fenêtre.
+        let needs_init = !self.0.ui.borrow().ui_initialized;
+        if needs_init {
+            gpui_kit::init(cx);
+            theme::init(cx);
+            self.0.ui.borrow_mut().ui_initialized = true;
+        }
+        let (remembered_bounds, remembered_display) = {
+            let ui = self.0.ui.borrow();
+            (ui.bounds, ui.display_id)
+        };
+        let (bounds, display_id) = resolve_window_placement(remembered_bounds, remembered_display, cx);
         let options = WindowOptions {
             window_bounds: Some(bounds),
-            window_min_size: Some(size(px(1080.), px(720.))),
+            display_id,
+            window_min_size: Some(size(px(theme::MIN_WINDOW_W), px(theme::MIN_WINDOW_H))),
             titlebar: Some(TitlebarOptions {
                 title: Some("DFWGHub".into()),
                 ..Default::default()
@@ -160,14 +227,22 @@ impl Runtime {
         };
         let runtime_window = self.clone();
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            crate::tray::set_main_window(crate::tray::hwnd_of(window));
+            let hwnd = crate::tray::hwnd_of(window);
+            crate::tray::set_main_window(hwnd);
+            platform::apply_window_chrome(
+                hwnd,
+                theme::SURFACE_INSET_RGB,
+                theme::CAPTION_TEXT_RGB,
+                theme::BORDER_RGB,
+            );
             let runtime_close = runtime_window.clone();
             // Le bouton Fermer de la barre de titre détruit la fenêtre pour
             // libérer son rendu (DirectX, polices, caches GPUI) ; le processus,
             // l'icône et les remappings restent actifs. Seul le menu de
             // l'icône « Quitter » arrête vraiment DFWGHub.
             window.on_window_should_close(cx, move |window, cx| {
-                runtime_close.remember_bounds(window.window_bounds());
+                let display = window.display(cx).map(|d| d.id());
+                runtime_close.remember_window_geometry(window.window_bounds(), display);
                 if crate::tray::should_stay_in_tray() {
                     crate::tray::set_main_window(0);
                     runtime_close.mark_pending_trim();
@@ -286,18 +361,24 @@ impl Runtime {
     }
 }
 
-/// Lance l'interface graphique : moteur (démo ou matériel) + hooks Windows.
-pub fn run(demo: bool) -> Result<(), String> {
+/// Lance l'interface graphique : moteur (démo ou matériel), hooks Windows et
+/// zone de notification. Si `start_minimized` est vrai et que l'icône tray est
+/// active, aucune fenêtre n'est créée (démarrage instantané, RAM minimale).
+pub fn run(demo: bool, start_minimized: bool) -> Result<(), String> {
     // Après une mise à jour intégrée, efface l'ancien exécutable renommé.
     crate::update::cleanup_leftover();
     let config = model::load_config();
-    update::check_async(config.update_repo.as_deref());
     let engine = crate::engine::spawn(demo, config.clone());
     let platform_handle =
         platform::start(engine.tx.clone(), engine.routing.clone(), engine.shared.clone());
     // L'icône de notification est indépendante de la fenêtre : même détruite,
     // l'application continue de piloter la souris et ses remappings.
     let tray_error = crate::tray::start(config.routing_enabled).err();
+    let launch_hidden = start_minimized && tray_error.is_none();
+    let update_repo = config.update_repo.clone();
+    if !launch_hidden {
+        update::check_async(update_repo.as_deref());
+    }
     let open_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let error_slot = Rc::clone(&open_error);
     // Copie conservée hors de la closure pour rendre la souris à la sortie.
@@ -308,10 +389,34 @@ pub fn run(demo: bool) -> Result<(), String> {
         .with_quit_mode(QuitMode::Explicit)
         .with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
-        gpui_kit::init(cx);
-        theme::init(cx);
         cx.set_app_identity("dev.dfw.dfwghub", "DFWGHub");
-        if let Err(err) = runtime.open_window(cx) {
+        if launch_hidden {
+            let runtime_trim = runtime.clone();
+            cx.spawn(async move |_cx| {
+                _cx.background_executor().timer(Duration::from_secs(3)).await;
+                if runtime_trim.live_app().is_none() {
+                    platform::trim_working_set();
+                }
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(20)).await;
+                update::check_async(update_repo.as_deref());
+            })
+            .detach();
+            if !demo && platform::is_elevated() {
+                let _ = thread::Builder::new()
+                    .name("dfwghub-migrate-admin-task".to_string())
+                    .spawn(|| {
+                        thread::sleep(Duration::from_secs(10));
+                        if platform::is_admin_startup_installed()
+                            && !platform::is_run_startup_entry_installed()
+                        {
+                            let _ = platform::install_admin_startup();
+                        }
+                    });
+            }
+        } else if let Err(err) = runtime.open_window(cx) {
             *error_slot.borrow_mut() = Some(err);
         }
         let runtime_for_poll = runtime.clone();
@@ -435,7 +540,12 @@ impl GHubApp {
             let _ = thread::Builder::new()
                 .name("dfwghub-check-admin-task".to_string())
                 .spawn(move || {
-                    let _ = tx.send(platform::is_admin_startup_installed());
+                    if platform::is_admin_startup_installed()
+                        && !platform::is_run_startup_entry_installed()
+                    {
+                        let _ = platform::install_admin_startup();
+                    }
+                    let _ = tx.send(platform::is_admin_startup_active());
                 });
             cx.spawn(async move |this, cx| {
                 loop {

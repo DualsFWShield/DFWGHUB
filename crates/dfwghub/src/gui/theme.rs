@@ -186,9 +186,22 @@ pub fn normalize_theme_contrast(theme: &mut Theme) {
     normalize_theme_accent(theme);
 }
 
+/// Couleurs partagées entre l'en-tête GPUI et la barre de titre Windows (DWM).
+pub const SURFACE_INSET_RGB: (u8, u8, u8) = (0x0b, 0x10, 0x18);
+pub const BORDER_RGB: (u8, u8, u8) = (0x1c, 0x27, 0x38);
+pub const CAPTION_TEXT_RGB: (u8, u8, u8) = (0x8e, 0xa1, 0xbc);
+
+/// Dimensions logiques par défaut et minimales de la fenêtre principale.
+pub const DEFAULT_WINDOW_W: f32 = 1140.;
+pub const DEFAULT_WINDOW_H: f32 = 690.;
+pub const MIN_WINDOW_W: f32 = 1080.;
+pub const MIN_WINDOW_H: f32 = 660.;
+
 /// Surface encastrée (en-tête, barre d'état, tuiles métriques, piste segmentée).
 pub fn surface_inset() -> Hsla {
-    rgb(0x000b_1018).into()
+    let (r, g, b) = SURFACE_INSET_RGB;
+    let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+    rgb(hex).into()
 }
 
 /// Dérive la palette de l'application depuis les jetons sémantiques du thème actif.
