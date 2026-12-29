@@ -623,6 +623,20 @@ pub struct GHubApp {
     admin_startup_busy: bool,
 }
 
+const APP_LOGO_PNG: &[u8] = include_bytes!("../../assets/dfwghub_logo.png");
+
+fn app_logo_image() -> std::sync::Arc<Image> {
+    static IMAGE: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            std::sync::Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                APP_LOGO_PNG.to_vec(),
+            ))
+        })
+        .clone()
+}
+
 impl GHubApp {
     fn new(
         cx: &mut Context<Self>,
@@ -3494,22 +3508,16 @@ impl GHubApp {
 
     fn top_bar(&mut self, shared: &SharedState, cx: &mut Context<Self>) -> Div {
         let pal = theme::palette(cx);
-        // Marque : pastille arrondie cyan + nom, dans l'esprit de DFW Audio Router.
+        // Marque : icône Stealth G502 officielle + nom.
         let brand = h_flex()
             .flex_shrink_0()
             .items_center()
             .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                img(app_logo_image())
                     .size(px(28.))
-                    .rounded(pal.control_radius)
-                    .border_1()
-                    .border_color(theme::accent().opacity(0.35))
-                    .bg(theme::accent_tint())
-                    .child(icon("mouse").size_4().text_color(theme::accent())),
+                    .rounded(px(6.))
+                    .flex_shrink_0(),
             )
             .child(
                 div()
