@@ -689,6 +689,63 @@ mod imp {
             }
         }
     }
+
+    /// Moniteur paresseux de l'état muet du micro Windows (WASAPI).
+    pub struct MicMuteMonitor {
+        endpoint: Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume>,
+        init_attempted: bool,
+    }
+
+    impl Default for MicMuteMonitor {
+        fn default() -> Self {
+            Self {
+                endpoint: None,
+                init_attempted: false,
+            }
+        }
+    }
+
+    impl MicMuteMonitor {
+        fn ensure_init(&mut self) {
+            if self.init_attempted {
+                return;
+            }
+            self.init_attempted = true;
+            unsafe {
+                use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole};
+                use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let Ok(enumerator) =
+                    CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                else {
+                    return;
+                };
+                let device = enumerator
+                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole));
+                let Ok(device) = device else {
+                    return;
+                };
+                self.endpoint = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+            }
+        }
+
+        pub fn is_muted(&mut self) -> Option<bool> {
+            self.ensure_init();
+            let ep = self.endpoint.as_ref()?;
+            unsafe {
+                match ep.GetMute() {
+                    Ok(muted) => Some(muted.as_bool()),
+                    Err(_) => {
+                        // Le périphérique micro a pu changer : on retentera au prochain appel.
+                        self.endpoint = None;
+                        self.init_attempted = false;
+                        None
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -723,11 +780,20 @@ mod imp {
             (0.0, 0.0, 0.0)
         }
     }
+
+    #[derive(Default)]
+    pub struct MicMuteMonitor;
+
+    impl MicMuteMonitor {
+        pub fn is_muted(&mut self) -> Option<bool> {
+            None
+        }
+    }
 }
 
 pub use imp::{
-    AudioMeter, detect_rgb_conflicts, open_windows_lighting_settings_async, sample_screen_8,
-    set_windows_dynamic_lighting, windows_dynamic_lighting_enabled,
+    AudioMeter, MicMuteMonitor, detect_rgb_conflicts, open_windows_lighting_settings_async,
+    sample_screen_8, set_windows_dynamic_lighting, windows_dynamic_lighting_enabled,
 };
 
 #[cfg(test)]

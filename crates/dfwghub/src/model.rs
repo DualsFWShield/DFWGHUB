@@ -21,6 +21,28 @@ fn default_hold() -> u32 {
     30
 }
 
+fn default_multi_hold_ms() -> u32 {
+    350
+}
+
+fn default_hotkey_clear_signal() -> String {
+    "Ctrl+Alt+Backspace".to_string()
+}
+
+fn default_bundle_version() -> u32 {
+    1
+}
+
+/// Couleurs par défaut des paliers DPI (cycle G7/G8).
+pub const DEFAULT_DPI_STAGE_COLORS: [[u8; 3]; 6] = [
+    [0, 110, 255],   // Bleu
+    [0, 229, 255],   // Cyan
+    [170, 50, 255],  // Violet
+    [255, 130, 0],   // Orange
+    [255, 32, 32],   // Rouge
+    [0, 230, 80],    // Vert
+];
+
 /// Action déclenchée par un bouton de la souris (remap universel par espion,
 /// ou hook souris de secours sur les périphériques sans espion 0x8110).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +72,18 @@ pub enum Binding {
         #[serde(default)]
         args: String,
     },
+    /// Maintenu, bascule temporairement tous les autres boutons sur la couche G-Shift.
+    GShift,
+    /// Déclenche une action différente selon appui court, appui long ou double-clic.
+    MultiAction {
+        tap: Box<Binding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold: Option<Box<Binding>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        double_tap: Option<Box<Binding>>,
+        #[serde(default = "default_multi_hold_ms")]
+        hold_ms: u32,
+    },
     /// Passe au palier DPI suivant de la liste de cyclage.
     DpiCycle,
     /// Bascule SmartShift entre roue libre et crantée.
@@ -72,6 +106,8 @@ impl Binding {
             Binding::Key { .. } => "Touche / raccourci",
             Binding::Macro { .. } => "Macro",
             Binding::LaunchApp { .. } => "Lancer une app",
+            Binding::GShift => "G-Shift (couche 2)",
+            Binding::MultiAction { .. } => "Multi-action",
             Binding::DpiCycle => "Palier DPI suivant",
             Binding::SmartShiftToggle => "Basculer SmartShift",
             Binding::ProfileNext => "Profil suivant",
@@ -105,6 +141,17 @@ pub fn binding_label(binding: &Binding) -> String {
         Binding::LaunchApp { path, .. } => {
             let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
             format!("App : {name}")
+        }
+        Binding::GShift => "G-Shift (couche 2)".to_string(),
+        Binding::MultiAction { tap, hold, double_tap, .. } => {
+            let mut parts = vec![format!("Court : {}", binding_label(tap))];
+            if let Some(h) = hold {
+                parts.push(format!("Long : {}", binding_label(h)));
+            }
+            if let Some(d) = double_tap {
+                parts.push(format!("Double : {}", binding_label(d)));
+            }
+            parts.join(" · ")
         }
         other => other.kind_label().to_string(),
     }
@@ -208,11 +255,38 @@ pub enum MacroStep {
     MouseScroll { delta: i32 },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroPlayMode {
+    #[default]
+    Once,
+    WhileHeld,
+    Toggle,
+}
+
+impl MacroPlayMode {
+    pub const ALL: [MacroPlayMode; 3] = [
+        MacroPlayMode::Once,
+        MacroPlayMode::WhileHeld,
+        MacroPlayMode::Toggle,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MacroPlayMode::Once => "Une fois",
+            MacroPlayMode::WhileHeld => "Maintenu",
+            MacroPlayMode::Toggle => "Bascule",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MacroDef {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub play_mode: MacroPlayMode,
     #[serde(default)]
     pub steps: Vec<MacroStep>,
 }
@@ -222,7 +296,12 @@ impl MacroDef {
         let id = id.into();
         let name = name.into();
         let name = if name.trim().is_empty() { id.clone() } else { name };
-        Self { id, name, steps: Vec::new() }
+        Self {
+            id,
+            name,
+            play_mode: MacroPlayMode::Once,
+            steps: Vec::new(),
+        }
     }
 
     pub fn display_name(&self) -> &str {
@@ -259,15 +338,24 @@ pub struct Profile {
     /// Nom d'application (ex. notepad.exe) auquel ce profil est associé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
+    /// Sous-chaîne du titre de fenêtre (insensible à la casse) pour affiner la règle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpi: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_rate_hz: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smart_shift: Option<SmartShiftSetting>,
+    /// Réglage LIGHTSYNC appliqué automatiquement avec ce profil (optionnel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<RgbSetting>,
     /// Liaisons de boutons, indexées par CID HID++ (ex. 0x0053 = bouton retour).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buttons: BTreeMap<u16, Binding>,
+    /// Liaisons de la couche secondaire G-Shift (actives tant qu'un bouton G-Shift est maintenu).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gshift_buttons: BTreeMap<u16, Binding>,
 }
 
 impl Profile {
@@ -275,10 +363,13 @@ impl Profile {
         Self {
             name: DEFAULT_PROFILE.to_string(),
             app: None,
+            window_title: None,
             dpi: None,
             report_rate_hz: None,
             smart_shift: None,
+            rgb: None,
             buttons: BTreeMap::new(),
+            gshift_buttons: BTreeMap::new(),
         }
     }
 
@@ -289,6 +380,24 @@ impl Profile {
     pub fn app_pattern(&self) -> Option<&str> {
         self.app.as_deref().map(str::trim).filter(|value| !value.is_empty())
     }
+
+    pub fn title_pattern(&self) -> Option<&str> {
+        self.window_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+}
+
+/// Pack portable de profils et macros pour l'import / export JSON.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileBundle {
+    #[serde(default = "default_bundle_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub macros: Vec<MacroDef>,
 }
 
 fn default_rgb_color() -> [u8; 3] {
@@ -757,6 +866,12 @@ pub struct DeviceSettings {
     /// Paliers parcourus par l'action « Palier DPI suivant ».
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dpi_stages: Vec<u16>,
+    /// Couleurs associées aux paliers DPI (indexées sur `dpi_stages`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dpi_stage_colors: Vec<[u8; 3]>,
+    /// Si vrai, flashe brièvement la couleur du palier DPI sur les LEDs lors d'un clic G7/G8.
+    #[serde(default)]
+    pub dpi_flash_enabled: bool,
     /// Si vrai (défaut), G8/G7 bouclent entre le palier max et min ;
     /// si faux, G8 s'arrête au palier max et G7 au palier min.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
@@ -772,10 +887,21 @@ impl Default for DeviceSettings {
     fn default() -> Self {
         Self {
             dpi_stages: Vec::new(),
+            dpi_stage_colors: Vec::new(),
+            dpi_flash_enabled: false,
             dpi_cycle: true,
             report_rate_hz: None,
             rgb: None,
         }
+    }
+}
+
+impl DeviceSettings {
+    pub fn stage_color(&self, index: usize) -> [u8; 3] {
+        self.dpi_stage_colors
+            .get(index)
+            .copied()
+            .unwrap_or(DEFAULT_DPI_STAGE_COLORS[index % DEFAULT_DPI_STAGE_COLORS.len()])
     }
 }
 
@@ -808,6 +934,21 @@ pub struct Config {
     /// Jeton facultatif requis par l'API RGB (`Authorization: Bearer` ou `X-DFWGHub-Token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rgb_api_token: Option<String>,
+    /// Affiche la souris en rouge lorsque le micro Windows (WASAPI) est coupé.
+    #[serde(default)]
+    pub rgb_mic_mute_enabled: bool,
+    /// Flashe les LEDs en rouge sous 15 % et en vert fixe à 100 % en charge.
+    #[serde(default)]
+    pub rgb_battery_alerts: bool,
+    /// Active les raccourcis clavier globaux (effacer signal, profil suivant).
+    #[serde(default = "default_true")]
+    pub global_hotkeys_enabled: bool,
+    /// Raccourci global pour acquitter/effacer les signaux RGB actifs.
+    #[serde(default = "default_hotkey_clear_signal")]
+    pub hotkey_clear_signal: String,
+    /// Raccourci global optionnel pour passer au profil suivant.
+    #[serde(default)]
+    pub hotkey_next_profile: String,
 }
 
 impl Default for Config {
@@ -823,6 +964,11 @@ impl Default for Config {
             rgb_api_enabled: true,
             rgb_api_port: DEFAULT_RGB_API_PORT,
             rgb_api_token: None,
+            rgb_mic_mute_enabled: false,
+            rgb_battery_alerts: false,
+            global_hotkeys_enabled: true,
+            hotkey_clear_signal: default_hotkey_clear_signal(),
+            hotkey_next_profile: String::new(),
         }
     }
 }
@@ -877,14 +1023,121 @@ impl Config {
         self.profiles.iter_mut().find(|p| p.name == name)
     }
 
-    /// Profil correspondant à une application (comparaison insensible à la casse
-    /// et au suffixe .exe), ou le profil par défaut.
-    pub fn profile_for_exe(&self, exe: &str) -> &Profile {
+    /// Profil correspondant à une fenêtre (`exe` + `title`), par priorité :
+    /// (1) `app` + `window_title`, (2) `window_title` seul, (3) `app` seul, (4) `default`.
+    pub fn profile_for_window(&self, exe: &str, title: &str) -> &Profile {
+        let title_lc = title.trim().to_lowercase();
+        let title_matches = |pattern: &str| {
+            let p = pattern.trim().to_lowercase();
+            !p.is_empty() && !title_lc.is_empty() && title_lc.contains(&p)
+        };
+        // 1. app ET titre
+        if let Some(p) = self.profiles.iter().find(|p| {
+            p.app_pattern().is_some_and(|a| exe_matches(a, exe))
+                && p.title_pattern().is_some_and(title_matches)
+        }) {
+            return p;
+        }
+        // 2. titre seul (aucune contrainte app)
+        if let Some(p) = self
+            .profiles
+            .iter()
+            .find(|p| p.app_pattern().is_none() && p.title_pattern().is_some_and(title_matches))
+        {
+            return p;
+        }
+        // 3. app seule (aucune contrainte titre)
+        if let Some(p) = self
+            .profiles
+            .iter()
+            .find(|p| p.title_pattern().is_none() && p.app_pattern().is_some_and(|a| exe_matches(a, exe)))
+        {
+            return p;
+        }
+        // 4. repli profil par défaut
         self.profiles
             .iter()
-            .find(|p| p.app_pattern().is_some_and(|pattern| exe_matches(pattern, exe)))
-            .or_else(|| self.profiles.iter().find(|p| p.is_default()))
+            .find(|p| p.is_default())
             .unwrap_or(&self.profiles[0])
+    }
+
+    /// Profil correspondant à une application (comparaison insensible à la casse
+    /// et au suffixe .exe), ou le profil par défaut.
+    #[allow(dead_code)]
+    pub fn profile_for_exe(&self, exe: &str) -> &Profile {
+        self.profile_for_window(exe, "")
+    }
+
+    /// Exporte les profils et macros courants sous forme de pack JSON portable.
+    pub fn export_bundle(&self) -> ProfileBundle {
+        ProfileBundle {
+            version: 1,
+            profiles: self.profiles.clone(),
+            macros: self.macros.clone(),
+        }
+    }
+
+    /// Importe un pack JSON en évitant les collisions de noms/identifiants et en
+    /// protégeant le profil `default`. Renvoie `(profils_ajoutés, macros_ajoutées)`.
+    pub fn import_bundle(&mut self, bundle: ProfileBundle) -> (usize, usize) {
+        let mut macro_remap: BTreeMap<String, String> = BTreeMap::new();
+        let mut macros_added = 0usize;
+        for mut macro_def in bundle.macros {
+            let orig_id = macro_def.id.trim().to_string();
+            if orig_id.is_empty() {
+                continue;
+            }
+            let mut new_id = orig_id.clone();
+            let mut suffix = 2u32;
+            while self.macros.iter().any(|m| m.id == new_id) {
+                new_id = format!("{orig_id}-{suffix}");
+                suffix += 1;
+            }
+            if new_id != orig_id {
+                macro_remap.insert(orig_id, new_id.clone());
+                macro_def.id = new_id;
+            }
+            self.macros.push(macro_def);
+            macros_added += 1;
+        }
+
+        fn remap_binding_macros(binding: &mut Binding, remap: &BTreeMap<String, String>) {
+            match binding {
+                Binding::Macro { macro_id } => {
+                    if let Some(new_id) = remap.get(macro_id) {
+                        *macro_id = new_id.clone();
+                    }
+                }
+                Binding::MultiAction { tap, hold, double_tap, .. } => {
+                    remap_binding_macros(tap, remap);
+                    if let Some(h) = hold {
+                        remap_binding_macros(h, remap);
+                    }
+                    if let Some(d) = double_tap {
+                        remap_binding_macros(d, remap);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut profiles_added = 0usize;
+        for mut profile in bundle.profiles {
+            if !macro_remap.is_empty() {
+                for b in profile.buttons.values_mut() {
+                    remap_binding_macros(b, &macro_remap);
+                }
+                for b in profile.gshift_buttons.values_mut() {
+                    remap_binding_macros(b, &macro_remap);
+                }
+            }
+            if profile.is_default() {
+                profile.name = "default-import".to_string();
+            }
+            self.add_profile(profile);
+            profiles_added += 1;
+        }
+        (profiles_added, macros_added)
     }
 
     pub fn next_profile_name(&self, current: &str) -> String {
@@ -1287,6 +1540,108 @@ pub fn key_to_vk(key: &str) -> Option<u16> {
     Some(vk)
 }
 
+/// Convertit un code virtuel Windows (VK) en nom canonique compatible avec `key_to_vk`.
+pub fn vk_to_key_name(vk: u16) -> Option<String> {
+    if (0x41..=0x5A).contains(&vk) {
+        return Some((b'A' + (vk - 0x41) as u8) as char).map(|c| c.to_string());
+    }
+    if (0x30..=0x39).contains(&vk) {
+        return Some((b'0' + (vk - 0x30) as u8) as char).map(|c| c.to_string());
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return Some(format!("F{}", vk - 0x70 + 1));
+    }
+    if (0x60..=0x69).contains(&vk) {
+        return Some(format!("NUMPAD{}", vk - 0x60));
+    }
+    let name = match vk {
+        0x08 => "BACKSPACE",
+        0x09 => "TAB",
+        0x0D => "ENTER",
+        0x10 | 0xA0 | 0xA1 => "SHIFT",
+        0x11 | 0xA2 | 0xA3 => "CTRL",
+        0x12 | 0xA4 | 0xA5 => "ALT",
+        0x13 => "PAUSE",
+        0x14 => "CAPSLOCK",
+        0x1B => "ESC",
+        0x20 => "SPACE",
+        0x21 => "PAGEUP",
+        0x22 => "PAGEDOWN",
+        0x23 => "END",
+        0x24 => "HOME",
+        0x25 => "LEFT",
+        0x26 => "UP",
+        0x27 => "RIGHT",
+        0x28 => "DOWN",
+        0x2C => "PRINTSCREEN",
+        0x2D => "INSERT",
+        0x2E => "DELETE",
+        0x5B => "LWIN",
+        0x5C => "RWIN",
+        0x5D => "APPS",
+        0x6A => "NUMPADMUL",
+        0x6B => "NUMPADADD",
+        0x6D => "NUMPADSUB",
+        0x6E => "NUMPADDEC",
+        0x6F => "NUMPADDIV",
+        0x90 => "NUMLOCK",
+        0x91 => "SCROLLLOCK",
+        0xA6 => "BROWSERBACK",
+        0xA7 => "BROWSERFORWARD",
+        0xA8 => "BROWSERREFRESH",
+        0xAC => "BROWSERHOME",
+        0xAD => "VOLUMEMUTE",
+        0xAE => "VOLUMEDOWN",
+        0xAF => "VOLUMEUP",
+        0xB0 => "MEDIANEXT",
+        0xB1 => "MEDIAPREV",
+        0xB2 => "MEDIASTOP",
+        0xB3 => "MEDIAPLAY",
+        0xB4 => "MAIL",
+        0xB5 => "MEDIASELECT",
+        0xB7 => "CALCULATOR",
+        0xBA => "SEMICOLON",
+        0xBB => "PLUS",
+        0xBC => "COMMA",
+        0xBD => "MINUS",
+        0xBE => "PERIOD",
+        0xBF => "SLASH",
+        0xC0 => "BACKTICK",
+        0xDB => "LBRACKET",
+        0xDC => "BACKSLASH",
+        0xDD => "RBRACKET",
+        0xDE => "QUOTE",
+        _ => return None,
+    };
+    Some(name.to_string())
+}
+
+/// Analyse un raccourci global (ex. `"Ctrl+Alt+Backspace"`) en `(fs_modifiers | MOD_NOREPEAT, vk)`.
+pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut mods = 0u32;
+    let mut key_name: Option<&str> = None;
+    for part in trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match part.to_ascii_uppercase().as_str() {
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL,
+            "ALT" => mods |= MOD_ALT,
+            "SHIFT" | "MAJ" => mods |= MOD_SHIFT,
+            "WIN" | "LWIN" | "META" => mods |= MOD_WIN,
+            _ => key_name = Some(part),
+        }
+    }
+    let vk = key_to_vk(key_name?)? as u32;
+    Some((mods | MOD_NOREPEAT, vk))
+}
+
 /// Code virtuel d'un caractère imprimable (disposition US) et présence de Maj.
 #[allow(dead_code)]
 pub fn char_to_vk(ch: char) -> Option<(u16, bool)> {
@@ -1621,6 +1976,8 @@ mod tests {
 
         let clamped = DeviceSettings {
             dpi_stages: vec![800, 1600, 3200],
+            dpi_stage_colors: Vec::new(),
+            dpi_flash_enabled: false,
             dpi_cycle: false,
             report_rate_hz: None,
             rgb: None,
@@ -1722,5 +2079,117 @@ mod tests {
         assert!(legacy.rgb_api_enabled);
         assert_eq!(legacy.rgb_api_port, DEFAULT_RGB_API_PORT);
         assert_eq!(legacy.rgb_api_token, None);
+        assert!(!legacy.rgb_mic_mute_enabled);
+        assert!(!legacy.rgb_battery_alerts);
+        assert!(legacy.global_hotkeys_enabled);
+        assert_eq!(legacy.hotkey_clear_signal, "Ctrl+Alt+Backspace");
+    }
+
+    #[test]
+    fn vk_reverse_lookup_and_hotkeys() {
+        for name in KEY_NAMES {
+            let vk = key_to_vk(name).unwrap();
+            let back = vk_to_key_name(vk).unwrap_or_else(|| panic!("VK sans nom : {vk:#x}"));
+            assert_eq!(key_to_vk(&back), Some(vk), "roundtrip cassé pour {name} -> {back}");
+        }
+        assert_eq!(vk_to_key_name(0x41).as_deref(), Some("A"));
+        assert_eq!(vk_to_key_name(0x35).as_deref(), Some("5"));
+        assert_eq!(vk_to_key_name(0xA0).as_deref(), Some("SHIFT"));
+        assert_eq!(vk_to_key_name(0xFFFF), None);
+
+        let hk = parse_hotkey("Ctrl+Alt+Backspace").unwrap();
+        assert_eq!(hk, (0x4003, 0x08));
+        assert_eq!(parse_hotkey("Maj+Win+F13"), Some((0x400C, 0x7C)));
+        assert_eq!(parse_hotkey(""), None);
+        assert_eq!(parse_hotkey("Ctrl+"), None);
+    }
+
+    #[test]
+    fn gshift_multi_action_and_window_title_profiles() {
+        let gshift = Binding::GShift;
+        let json = serde_json::to_string(&gshift).unwrap();
+        assert_eq!(serde_json::from_str::<Binding>(&json).unwrap(), gshift);
+
+        let multi = Binding::MultiAction {
+            tap: Box::new(Binding::Key {
+                key: "MEDIAPLAY".into(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+            }),
+            hold: Some(Box::new(Binding::LaunchApp {
+                path: "spotify.exe".into(),
+                args: String::new(),
+            })),
+            double_tap: Some(Box::new(Binding::ProfileNext)),
+            hold_ms: 400,
+        };
+        let mj = serde_json::to_string(&multi).unwrap();
+        assert_eq!(serde_json::from_str::<Binding>(&mj).unwrap(), multi);
+        assert!(binding_label(&multi).contains("Court :"));
+        assert!(binding_label(&multi).contains("Long :"));
+        assert!(binding_label(&multi).contains("Double :"));
+
+        let mut cfg = Config::default();
+        let mut browser = Profile::default_profile();
+        browser.name = "Navigateur".into();
+        browser.app = Some("chrome.exe".into());
+        cfg.add_profile(browser);
+
+        let mut docs_title = Profile::default_profile();
+        docs_title.name = "Docs".into();
+        docs_title.window_title = Some("github".into());
+        cfg.add_profile(docs_title);
+
+        let mut exact = Profile::default_profile();
+        exact.name = "ChromeGitHub".into();
+        exact.app = Some("chrome.exe".into());
+        exact.window_title = Some("GitHub".into());
+        cfg.add_profile(exact);
+
+        assert_eq!(
+            cfg.profile_for_window("chrome.exe", "Repo - GitHub").name,
+            "ChromeGitHub"
+        );
+        assert_eq!(
+            cfg.profile_for_window("firefox.exe", "PR GitHub").name,
+            "Docs"
+        );
+        assert_eq!(
+            cfg.profile_for_window("chrome.exe", "Accueil").name,
+            "Navigateur"
+        );
+        assert_eq!(
+            cfg.profile_for_window("notepad.exe", "Sans titre").name,
+            DEFAULT_PROFILE
+        );
+    }
+
+    #[test]
+    fn bundle_export_import_avoids_collisions_and_remaps_macros() {
+        let mut src = Config::default();
+        let mut m = MacroDef::new("ping", "Ping");
+        m.play_mode = MacroPlayMode::Toggle;
+        m.steps.push(MacroStep::Delay { ms: 50 });
+        src.macros.push(m);
+        let mut p = Profile::default_profile();
+        p.name = "Jeu".into();
+        p.buttons.insert(0x0052, Binding::Macro { macro_id: "ping".into() });
+        src.add_profile(p);
+
+        let bundle = src.export_bundle();
+        let mut dst = src.clone();
+        let (profs, macs) = dst.import_bundle(bundle);
+        assert_eq!(profs, 2);
+        assert_eq!(macs, 1);
+        assert_eq!(dst.macros.len(), 2);
+        assert!(dst.macros.iter().any(|m| m.id == "ping-2"));
+        let imported = dst.profile("Jeu-2").expect("profil renommé");
+        assert_eq!(
+            imported.buttons.get(&0x0052),
+            Some(&Binding::Macro { macro_id: "ping-2".into() })
+        );
+        assert!(dst.profile("default-import").is_some());
     }
 }

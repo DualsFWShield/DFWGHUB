@@ -1061,6 +1061,11 @@ impl GHubApp {
         let build_snippet =
             "cargo build; if ($LASTEXITCODE -eq 0) { DFWGHub signal build_ok } else { DFWGHub signal build_fail }"
                 .to_string();
+        let claude_snippet =
+            r#"{"hooks":{"Notification":[{"command":"DFWGHub signal attention --label \"Claude attend\""}],"Stop":[{"command":"DFWGHub signal done --label \"Claude terminé\""}]}}"#
+                .to_string();
+
+        let automations = self.lighting_automations_box(shared, pal, window, cx);
 
         let body = v_flex()
             .w_full()
@@ -1092,6 +1097,8 @@ impl GHubApp {
                     ),
             )
             .child(divider(pal))
+            .child(automations)
+            .child(divider(pal))
             .child(
                 v_flex()
                     .w_full()
@@ -1108,6 +1115,13 @@ impl GHubApp {
                 build_snippet,
                 pal,
                 cx,
+            ))
+            .child(self.lighting_snippet_box(
+                "copy-claude",
+                "Hook Claude Code (settings.json)",
+                claude_snippet,
+                pal,
+                cx,
             ));
 
         panel_header(
@@ -1117,6 +1131,125 @@ impl GHubApp {
             Some(status_badge.into_any_element()),
             body,
         )
+    }
+
+    #[inline(never)]
+    fn lighting_automations_box(
+        &mut self,
+        shared: &SharedState,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hk_clear_input = self.input(
+            "hotkey_clear",
+            self.hotkey_clear_edit.clone(),
+            "Ctrl+Alt+Backspace",
+            window,
+            cx,
+        );
+        let pomo_row = match shared.pomodoro {
+            Some(pomo) => {
+                let phase_lbl = match pomo.phase {
+                    crate::engine::PomodoroPhase::Work => "Travail",
+                    crate::engine::PomodoroPhase::Break => "Pause",
+                };
+                let mins = pomo.remaining_secs / 60;
+                let secs = pomo.remaining_secs % 60;
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(badge(
+                        cx,
+                        format!("{phase_lbl} · {mins:02}:{secs:02}"),
+                        Tone::Accent,
+                    ))
+                    .child(
+                        control_button("pomo-stop")
+                            .outline()
+                            .label("Stop")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.engine.send(crate::engine::Command::StopPomodoro);
+                                cx.notify();
+                            })),
+                    )
+            }
+            None => h_flex()
+                .items_center()
+                .gap(px(4.))
+                .child(muted("Pomodoro :", pal))
+                .child(
+                    chip("pomo-25", "25/5", false, pal).on_click(cx.listener(|this, _, _, cx| {
+                        this.engine.send(crate::engine::Command::StartPomodoro {
+                            work_mins: 25,
+                            break_mins: 5,
+                        });
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    chip("pomo-50", "50/10", false, pal).on_click(cx.listener(|this, _, _, cx| {
+                        this.engine.send(crate::engine::Command::StartPomodoro {
+                            work_mins: 50,
+                            break_mins: 10,
+                        });
+                        cx.notify();
+                    })),
+                ),
+        };
+        v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(muted("Automatisations intelligentes & raccourcis", pal))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        toggle("rgb-mic-mute", self.config.rgb_mic_mute_enabled)
+                            .label("Micro muté (WASAPI)")
+                            .accessibility_label("Afficher la souris en rouge quand le micro est coupé")
+                            .on_click(Self::on_switch(cx, |this, checked, _, cx| {
+                                this.set_rgb_mic_mute_enabled(checked, cx);
+                            })),
+                    )
+                    .when(shared.mic_muted == Some(true), |this| {
+                        this.child(badge(cx, "MICRO COUPÉ", Tone::Danger))
+                    })
+                    .child(
+                        toggle("rgb-bat-alerts", self.config.rgb_battery_alerts)
+                            .label("Alertes batterie LED")
+                            .accessibility_label("Flasher les LEDs à batterie faible ou 100 pour cent")
+                            .on_click(Self::on_switch(cx, |this, checked, _, cx| {
+                                this.set_rgb_battery_alerts(checked, cx);
+                            })),
+                    )
+                    .child(pomo_row),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        toggle("hk-enabled", self.config.global_hotkeys_enabled)
+                            .label("Raccourci effacer signal")
+                            .accessibility_label("Activer le raccourci global pour effacer un signal")
+                            .on_click(Self::on_switch(cx, |this, checked, _, cx| {
+                                this.set_global_hotkeys_enabled(checked, cx);
+                            })),
+                    )
+                    .child(div().w(px(165.)).child(control_input(&hk_clear_input)))
+                    .child(
+                        control_button("hk-apply")
+                            .outline()
+                            .label("Appliquer")
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_hotkeys(cx))),
+                    ),
+            )
     }
 
     #[inline(never)]

@@ -2,9 +2,10 @@
 //! SmartShift / crantage de la molette.
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{h_flex, v_flex};
@@ -156,12 +157,22 @@ impl GHubApp {
         };
 
         // ---------- Paliers DPI (G8 / G7) ----------
-        let (stages, dpi_cycle) = self
+        let (stages, dpi_cycle, dpi_flash, stage_colors) = self
             .config
             .devices
             .get(&snap.key)
-            .map(|settings| (settings.dpi_stages.clone(), settings.dpi_cycle))
-            .unwrap_or_else(|| (Vec::new(), true));
+            .map(|settings| {
+                let colors: Vec<[u8; 3]> = (0..settings.dpi_stages.len())
+                    .map(|i| settings.stage_color(i))
+                    .collect();
+                (
+                    settings.dpi_stages.clone(),
+                    settings.dpi_cycle,
+                    settings.dpi_flash_enabled,
+                    colors,
+                )
+            })
+            .unwrap_or_else(|| (Vec::new(), true, false, Vec::new()));
         let current_dpi = snap.dpi.as_ref().map(|d| d.x);
         let stages_content: AnyElement = if stages.is_empty() {
             muted(
@@ -174,6 +185,11 @@ impl GHubApp {
             for (index, stage) in stages.iter().enumerate() {
                 let stage_val = *stage;
                 let active = current_dpi == Some(stage_val);
+                let dot = stage_colors
+                    .get(index)
+                    .copied()
+                    .unwrap_or(crate::model::DEFAULT_DPI_STAGE_COLORS[index % 6]);
+                let dot_u32 = ((dot[0] as u32) << 16) | ((dot[1] as u32) << 8) | dot[2] as u32;
                 let hover_bg = if active {
                     theme::accent_tint_hover()
                 } else {
@@ -199,11 +215,33 @@ impl GHubApp {
                         .overflow_hidden()
                         .child(
                             div()
+                                .id(("dpi-stage-color", index))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(22.))
+                                .h_full()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.control_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cycle_stage_color(index, cx)
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(10.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(gpui::Hsla::white().opacity(0.45))
+                                        .bg(rgb(dot_u32)),
+                                ),
+                        )
+                        .child(
+                            div()
                                 .id(("dpi-stage-apply", index))
                                 .flex()
                                 .items_center()
                                 .h_full()
-                                .px(px(9.))
+                                .px(px(7.))
                                 .text_size(px(12.5))
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
@@ -284,6 +322,15 @@ impl GHubApp {
                         },
                         pal,
                     )),
+            )
+            .child(div().w(px(1.)).h(px(22.)).bg(pal.border))
+            .child(
+                toggle("dpi-flash-toggle", dpi_flash)
+                    .label("Flash LED")
+                    .accessibility_label("Flasher la couleur du palier DPI sur les LEDs")
+                    .on_click(Self::on_switch(cx, |this, checked, _, cx| {
+                        this.set_dpi_flash_enabled(checked, cx)
+                    })),
             );
         let stages_panel_content = v_flex()
             .w_full()
@@ -541,6 +588,8 @@ impl GHubApp {
                     )),
             );
 
+        let tester_panel = self.sensors_tester_panel(pal, cx);
+
         v_flex()
             .size_full()
             .gap_3()
@@ -550,7 +599,136 @@ impl GHubApp {
                     .w_full()
                     .child(self.view_title("Capteurs & molette", pal)),
             )
-            .child(Self::scroll_area("scroll-sensors", content))
+            .child(Self::scroll_area(
+                "scroll-sensors",
+                v_flex().w_full().gap_3().child(content).child(tester_panel),
+            ))
             .into_any_element()
+    }
+
+    #[inline(never)]
+    fn sensors_tester_panel(&self, pal: super::theme::Palette, cx: &mut Context<Self>) -> Div {
+        let active = self.tester_active;
+        let min_click = self
+            .tester_min_click_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "—".to_string());
+        let pad = div()
+            .id("hz-tester-pad")
+            .flex()
+            .flex_1()
+            .min_w(px(220.))
+            .h(px(62.))
+            .items_center()
+            .justify_center()
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(if active {
+                theme::accent().opacity(0.75)
+            } else {
+                pal.border
+            })
+            .bg(if active {
+                theme::accent_tint()
+            } else {
+                theme::surface_inset()
+            })
+            .when(active, |this| {
+                this.cursor_crosshair()
+                    .on_mouse_move(cx.listener(|this, _, _, cx| this.tester_record_move(cx)))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.tester_record_click(cx)
+                    }))
+            })
+            .child(muted(
+                if active {
+                    "Bougez la souris et cliquez ici pour mesurer…"
+                } else {
+                    "Inactif (0 % CPU) — cliquez Démarrer pour mesurer Hz et clics"
+                },
+                pal,
+            ));
+
+        let body = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(
+                control_button("hz-tester-toggle")
+                    .outline()
+                    .label(if active { "Arrêter" } else { "Démarrer" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tester_active = !this.tester_active;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                control_button("hz-tester-reset")
+                    .ghost()
+                    .label("RAZ")
+                    .on_click(cx.listener(|this, _, _, cx| this.tester_reset(cx))),
+            )
+            .child(pad)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(
+                        v_flex().items_center().child(muted("Actuel", pal)).child(
+                            div()
+                                .font_family(widgets::MONO)
+                                .text_body()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::accent())
+                                .child(format!("{} Hz", self.tester_last_hz)),
+                        ),
+                    )
+                    .child(
+                        v_flex().items_center().child(muted("Pic", pal)).child(
+                            div()
+                                .font_family(widgets::MONO)
+                                .text_body()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(format!("{} Hz", self.tester_peak_hz)),
+                        ),
+                    )
+                    .child(
+                        v_flex().items_center().child(muted("Clics", pal)).child(
+                            div()
+                                .font_family(widgets::MONO)
+                                .text_body()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(self.tester_clicks.to_string()),
+                        ),
+                    )
+                    .child(
+                        v_flex().items_center().child(muted("Écart min", pal)).child(
+                            div()
+                                .font_family(widgets::MONO)
+                                .text_body()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(min_click),
+                        ),
+                    ),
+            );
+
+        panel_header(
+            pal,
+            "Testeur Hz & clics en direct",
+            "activity",
+            Some(
+                badge(
+                    cx,
+                    if active { "Mesure active" } else { "En veille" },
+                    if active { Tone::Accent } else { Tone::Info },
+                )
+                .into_any_element(),
+            ),
+            body,
+        )
     }
 }

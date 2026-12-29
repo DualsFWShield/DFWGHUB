@@ -1,6 +1,6 @@
 # DFWGHub
 
-![Licence MIT](https://img.shields.io/badge/licence-MIT-22c55e) ![Windows](https://img.shields.io/badge/plateforme-Windows-0ea5e9) ![Rust stable](https://img.shields.io/badge/Rust-stable-f97316) ![84 tests](https://img.shields.io/badge/tests-84%20(81%20par%20d%C3%A9faut)-3b82f6) ![Sans Electron](https://img.shields.io/badge/Electron-0-111827)
+![Licence MIT](https://img.shields.io/badge/licence-MIT-22c55e) ![Windows](https://img.shields.io/badge/plateforme-Windows-0ea5e9) ![Rust stable](https://img.shields.io/badge/Rust-stable-f97316) ![90 tests](https://img.shields.io/badge/tests-90%20(87%20par%20d%C3%A9faut)-3b82f6) ![Sans Electron](https://img.shields.io/badge/Electron-0-111827)
 
 **Le remplaçant léger de Logitech G HUB pour votre G502 X PLUS.** Un seul exécutable natif en Rust, une interface GPUI, une CLI complète et le protocole HID++ 2.0 piloté directement — sans Electron, sans compte Logitech, sans fenêtre de console.
 
@@ -13,8 +13,9 @@
 - **Un seul binaire** : `DFWGHub.exe` release = **21,0 Mo** (22 014 464 octets), contre **≈ 2,1 Go** pour G HUB sur le poste de mesure (648 Mo dans `C:\Program Files\LGHUB` + 1,5 Go de données dans `C:\ProgramData\LGHUB`).
 - **Léger en mémoire** : environ **3 Mo de mémoire de travail** fenêtre fermée dans la zone de notification (le rendu GPUI est détruit), ~28–30 Mo après réouverture et ~68 Mo au tout premier lancement (working set ; la mémoire privée compte les ressources DirectX/GPUI partagées).
 - **Tout est natif** : rendu **GPUI**, bibliothèque **HID++ 2.0** maison (`crates/logi-hid`), aucune dépendance Electron/Chromium.
-- **Les 11 boutons du G502 X PLUS sont remappables** : clics, palettes G4/G5, pavé G (DPI Shift maintenu), inclinaisons, G9/G8/G7 — via le **remap universel hybride** (canal HID direct ou espion 0x8110), avec sélecteur de touches en 1 clic par catégories (8 catégories + alias FR), liaison **Lancer une app** et macros étendues (11 types d'étapes dont texte Unicode AZERTY, apps, URLs, PowerShell, clics et molette).
-- **API RGB locale & signaux externes** : serveur HTTP/1.1 local (`http://127.0.0.1:27150`) et CLI `DFWGHub signal ...` permettant aux agents IA, scripts de build et autres applis de faire clignoter, pulser, afficher une progression ou une couleur prioritaire sur la souris, avec restauration automatique de l'éclairage normal.
+- **Les 11 boutons du G502 X PLUS sont remappables** : clics, palettes G4/G5, pavé G (DPI Shift maintenu), inclinaisons, G9/G8/G7 — via le **remap universel hybride** (canal HID direct ou espion 0x8110), couche secondaire **G-Shift**, gestes **Multi-action** (appui court / maintien / double-appui sans latence si aucun double-appui), sélecteur de touches en 1 clic par catégories (8 catégories + alias FR + **capture en 1 coup**), liaison **Lancer une app** (`Parcourir…` natif) et macros étendues (11 types d'étapes, modes **Une fois / Maintenu / Bascule**, **enregistreur clavier/souris en direct** à hooks temporaires).
+- **API RGB locale & automatisations intelligentes** : serveur HTTP/1.1 local (`http://127.0.0.1:27150`) et CLI `DFWGHub signal ...`, **voyant micro coupé (WASAPI)** opt-in, **flash LED de palier DPI** (couleur par palier), **LIGHTSYNC par profil**, **alertes LED batterie** (≤ 15 % rouge, 100 % charge vert), **minuteur Pomodoro** (`25/5`, `50/10`), **raccourcis globaux Windows** (`RegisterHotKey`, 0 % CPU) et extrait **Hook Claude Code (`settings.json`)**.
+- **Profils & télémétrie sobres** : bascule par application **et titre de fenêtre** (sous-chaîne, priorité `app+titre > titre > app > défaut`), **import/export JSON portable** (profils + macros sans collision), **estimation d'autonomie + mini-graphe batterie** (120 échantillons) et **testeur Hz & clics en direct** opt-in (0 % CPU hors test).
 - **Les 7 onglets couvrent tout** : Périphériques, Capteurs, Boutons & macros, Éclairage LIGHTSYNC, Profils & applications, Journal, Mises à jour.
 - **Zone de notification** : fermer la fenêtre laisse le moteur et les remappings actifs ; l'icône affiche la **batterie en direct** et son menu permet d'ouvrir, mettre en pause ou quitter proprement.
 - **Mise à jour intégrée** : l'onglet Mises à jour interroge GitHub Releases, télécharge le portable et redémarre sur la nouvelle version.
@@ -38,10 +39,10 @@ Une fois installé, plus besoin de retélécharger l'installateur : **l'onglet M
 ## Prise en main
 
 1. **Lancer DFWGHub** (ou `DFWGHub.exe --demo` pour explorer avec une souris simulée) — la fenêtre s'ouvre sur l'onglet **Périphériques** : identité, firmware, batterie, fonctions HID++ et profils embarqués.
-2. **Capteurs** : réglez les DPI, le taux de rapport mémorisé et réappliqué automatiquement (125 à 8000 Hz selon le matériel), les paliers G8/G7 (mode cyclique ou butée min/max) et SmartShift.
-3. **Boutons & macros** : activez l'interrupteur **Remappings**, cliquez un point du schéma de la souris, puis choisissez l'action à droite (défaut natif, désactivé, touche/raccourci avec liste directe en 8 catégories et alias FR, macro, lancer une app avec raccourcis rapides, palier DPI suivant, bascule SmartShift, profil suivant). L'onglet **Macros** propose 11 types d'étapes (appui, maintien, relâchement, pause, texte Unicode AZERTY/accents, raccourci, lancer une app, ouvrir URL, commande PowerShell, clic souris, molette).
-4. **Éclairage** : Préréglages (8 effets), Freestyle (8 LEDs à la main), Animations (6 effets logiciels) ou **API & Signaux** (serveur HTTP local, tests en 1 clic, extraits CLI/PowerShell copiables, bandeau `Signal actif`) — avec aperçu de la G502 X PLUS.
-5. **Profils & applications** : créez des profils par application, activez la bascule automatique selon la fenêtre au premier plan, choisissez les réglages matériels à appliquer.
+2. **Capteurs** : réglez les DPI, le taux de rapport mémorisé et réappliqué automatiquement (125 à 8000 Hz selon le matériel), les paliers G8/G7 (mode cyclique ou butée min/max, couleur par palier + **Flash LED**), SmartShift et le **testeur Hz & clics en direct** opt-in (0 % CPU à l'arrêt).
+3. **Boutons & macros** : activez l'interrupteur **Remappings**, basculez entre les couches **Normal** et **G-Shift**, cliquez un point du schéma, puis choisissez l'action (défaut natif, désactivé, touche/raccourci avec 8 catégories + alias FR + **Capturer…**, macro, lancer une app avec **Parcourir…**, **G-Shift**, **Multi-action** court/long/double-appui, palier DPI suivant, bascule SmartShift, profil suivant). L'onglet **Macros** propose 11 types d'étapes, les modes **Une fois / Maintenu / Bascule**, un **enregistreur en direct** (clavier + souris) et l'import/export JSON.
+4. **Éclairage** : Préréglages (8 effets), Freestyle (8 LEDs à la main), Animations (6 effets logiciels) ou **API & Signaux** (serveur HTTP local, automatisations opt-in micro WASAPI / alertes batterie / Pomodoro `25/5` et `50/10` / raccourcis globaux `RegisterHotKey`, tests en 1 clic, extraits CLI/PowerShell/Hook Claude Code copiables, bandeau `Signal actif`) — avec aperçu de la G502 X PLUS.
+5. **Profils & applications** : créez des profils par application et/ou **titre de fenêtre**, activez la bascule automatique, choisissez les réglages matériels et l'**éclairage LIGHTSYNC par profil** à appliquer, et exportez/importez votre bundle JSON (profils + macros).
 
 Fermer la fenêtre par la croix **ne quitte pas** DFWGHub : le moteur, les remappings et l'icône restent actifs. Pour arrêter complètement, clic droit sur l'icône → **Quitter**.
 
@@ -53,10 +54,10 @@ Capture principale — **Boutons & macros**, remap universel actif :
 
 | Onglet | Ce qu'on y fait |
 |---|---|
-| ![Périphériques](artifacts/dfwghub-peripheriques.png) **Périphériques** | Identité, liaison, firmware, batterie, 13 fonctions HID++ 2.0, profils embarqués (lire, repasser en mode hôte, activer un profil). |
-| ![Capteurs & molette](artifacts/dfwghub-capteurs.png) **Capteurs & molette** | Sensibilité DPI (100–25600 selon le capteur), valeur exacte et raccourcis, paliers G8/G7 avec cyclage ou butée min/max (`dpi_cycle`), taux de rapport mémorisé et réappliqué automatiquement, SmartShift (mode et seuil). |
-| ![Éclairage LIGHTSYNC](artifacts/dfwghub-eclairage.png) **Éclairage LIGHTSYNC** | Préréglages (désactivé, fixe, cycle, pulsation, vague, pointe Pulsar, échantillonneur d'écran, visualiseur audio), Freestyle 8 LEDs (sélection/pinceau), Animations, luminosité, vitesse, direction, verrouillage/désactivation auto avec Éclairage dynamique Windows, onglet **API & Signaux** et bandeau persistant `Signal actif`. |
-| ![Profils & applications](artifacts/dfwghub-profils.png) **Profils & applications** | Bascule automatique par application au premier plan, création/suppression de profils, réglages forcés (DPI, taux, SmartShift), liaisons de boutons, application au périphérique. |
+| ![Périphériques](artifacts/dfwghub-peripheriques.png) **Périphériques** | Identité, liaison, firmware, batterie avec **estimation d'autonomie et mini-graphe** (tampon circulaire 120 points), 13 fonctions HID++ 2.0, profils embarqués (lire, repasser en mode hôte, activer un profil). |
+| ![Capteurs & molette](artifacts/dfwghub-capteurs.png) **Capteurs & molette** | Sensibilité DPI (100–25600 selon le capteur), valeur exacte et raccourcis, paliers G8/G7 (cyclage ou butée min/max `dpi_cycle`, couleur par palier + **Flash LED**), taux de rapport mémorisé et réappliqué, SmartShift, et **testeur Hz & clics en direct** opt-in (0 % CPU en veille). |
+| ![Éclairage LIGHTSYNC](artifacts/dfwghub-eclairage.png) **Éclairage LIGHTSYNC** | Préréglages (8 effets), Freestyle 8 LEDs, Animations (6 effets), verrouillage/désactivation auto avec Éclairage dynamique Windows, onglet **API & Signaux** (automatisations WASAPI micro coupé, alertes batterie LED, Pomodoro `25/5` & `50/10`, raccourci global `RegisterHotKey`, extraits CLI/PowerShell/Hook Claude Code) et bandeau persistant `Signal actif`. |
+| ![Profils & applications](artifacts/dfwghub-profils.png) **Profils & applications** | Bascule automatique par application et/ou **titre de fenêtre** (`app+titre > titre > app > défaut`), création/suppression, réglages forcés (DPI, taux, SmartShift, **LIGHTSYNC par profil**), liaisons Normal/G-Shift, **import/export JSON portable** (profils + macros). |
 | ![Journal](artifacts/dfwghub-journal.png) **Journal** | Les 400 derniers événements du moteur, filtrables par niveau (OK, Info, Avert., Erreur). |
 | ![Mises à jour](artifacts/dfwghub-mises-a-jour.png) **Mises à jour** | Version installée et identifiant de build, dépôt GitHub surveillé, recherche de release, notes de version, installation du portable et redémarrage. |
 
@@ -68,7 +69,7 @@ DFWGHub expose une API HTTP/1.1 JSON **uniquement en loopback** (`http://127.0.0
 
 - **Priorité & restauration automatique** : les signaux externes forment une couche prioritaire (par `priority`, puis le plus récent) qui met en pause l'animation normale ; à l'expiration (`duration_ms`) ou à l'effacement, DFWGHub **restaure automatiquement** l'éclairage habituel.
 - **Authentification optionnelle** : si `rgb_api_token` est défini dans `config.json`, chaque requête doit envoyer `Authorization: Bearer <jeton>` ou `X-DFWGHub-Token: <jeton>` (HTTP `401` sinon).
-- **Contrôle dans l'interface** : onglet **Éclairage → API & Signaux** (activation/désactivation, port rechargé à chaud, état d'écoute, boutons de test en 1 clic, extraits copiables, et bandeau persistant `Signal actif` sur tous les modes).
+- **Contrôle dans l'interface** : onglet **Éclairage → API & Signaux** (activation/désactivation, port rechargé à chaud, état d'écoute, automatisations intelligentes opt-in : voyant micro coupé WASAPI, alertes batterie LED, minuteur Pomodoro `25/5` ou `50/10`, raccourci global `RegisterHotKey` sans polling pour effacer le signal ou passer au profil suivant, boutons de test en 1 clic, extraits copiables dont **Hook Claude Code `settings.json`**, et bandeau persistant `Signal actif` sur tous les modes).
 
 | Méthode & route | Rôle |
 |---|---|
@@ -212,7 +213,7 @@ DFWGHub run
 ### Configuration
 
 - **Fichier** : `%APPDATA%\DFWGHub\config.json` (Linux/macOS : `$XDG_CONFIG_HOME/DFWGHub/config.json` ou `~/.config/DFWGHub/config.json`).
-- **Contenu** : `active_profile`, `auto_switch`, `routing_enabled`, `rgb_api_enabled` (défaut `true`), `rgb_api_port` (défaut `27150`), `rgb_api_token` (optionnel), `profiles` (application associée, DPI, taux, SmartShift, liaisons de boutons par CID), `macros`, `devices` (paliers DPI, `dpi_cycle`, taux mémorisé, réglage RGB complet) et éventuellement `update_repo`.
+- **Contenu** : `active_profile`, `auto_switch`, `routing_enabled`, `rgb_api_enabled` (défaut `true`), `rgb_api_port` (défaut `27150`), `rgb_api_token` (optionnel), `rgb_mic_mute_enabled`, `rgb_battery_alerts`, `global_hotkeys_enabled`, `hotkey_clear_signal`, `hotkey_next_profile`, `profiles` (application et `window_title` associés, DPI, taux, SmartShift, `rgb` par profil, `buttons` et `gshift_buttons` par CID), `macros` (`play_mode` : `once`/`while_held`/`toggle`), `devices` (paliers DPI, `dpi_stage_colors`, `dpi_flash_enabled`, `dpi_cycle`, taux mémorisé, réglage RGB complet) et éventuellement `update_repo`.
 - **Robustesse** : fichier absent ou illisible → valeurs par défaut, routage désactivé. Si `%APPDATA%\DFWGHub\config.json` n'existe pas encore, l'ancien `%APPDATA%\ghub-lite\config.json` est lu pour ne rien perdre ; le premier enregistrement écrit au nouvel emplacement.
 
 ### Compilation, tests et CI
@@ -222,12 +223,12 @@ Prérequis : **Rust stable** et les outils de compilation **MSVC** (Visual Studi
 ```powershell
 cargo build --release --locked -p dfwghub       # binaire : target\release\DFWGHub.exe
 cargo test -q -p logi-hid                       # 29 tests
-cargo test -q -p dfwghub                        # 55 tests (3 ignorés par défaut)
+cargo test -q -p dfwghub                        # 61 tests (3 ignorés par défaut)
 cargo run -p logi-hid --example probe           # sonde matérielle en lecture seule
 makensis /DVERSION=0.1.0 installer\DFWGHub.nsi  # installateur (après build release, dist\ existant)
 ```
 
-Total : **84 tests**, dont **81 exécutés par défaut**. Les 3 ignorés sont `dump_badge_previews` (aperçus GDI de l'icône, à lancer avec `-- --ignored`) et deux tests réseau `network_*` qui interrogent réellement l'API GitHub. Un build de type CI définit `DFWGHUB_BUILD_ID=0.1.0-build.N` (intégré au binaire et comparé par la mise à jour).
+Total : **90 tests**, dont **87 exécutés par défaut**. Les 3 ignorés sont `dump_badge_previews` (aperçus GDI de l'icône, à lancer avec `-- --ignored`) et deux tests réseau `network_*` qui interrogent réellement l'API GitHub. Un build de type CI définit `DFWGHUB_BUILD_ID=0.1.0-build.N` (intégré au binaire et comparé par la mise à jour).
 
 Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) s'exécute à **chaque push** et manuellement sur `windows-latest` :
 
@@ -251,12 +252,13 @@ Légende : ✅ vérifié sur matériel réel · 🟢 testé (simulateur/automati
 | Profils embarqués | ✅ | Lecture, mode hôte, activation ; CRC contrôlés ; **aucune écriture** en mémoire embarquée. |
 | SmartShift | 🟡 | Lecture seule sur G502 X PLUS : le firmware refuse l'écriture (l'interface l'indique). |
 | Éclairage LIGHTSYNC (0x8071/0x8081) | ✅ + 🟢 | Ordre des 8 LEDs vérifié par caméra sur matériel réel ; 8 préréglages, Freestyle, 6 animations, échantillonneur d'écran et visualiseur audio couverts par tests ; la CLI garde la mention « expérimental ». |
-| Remap universel (0x8110) | 🟢 | Décodage de l'espion corrigé et plan direct/muet couvert de bout en bout sur simulateur (par profil, à chaud, DPI Shift, restauration). **Passage physique des 11 boutons avec ce build à refaire.** |
+| Remap universel (0x8110), G-Shift & Multi-action | 🟢 | Couche G-Shift, gestes court/maintien/double-appui (sans délai quand `double_tap` est absent) et plan direct/muet couverts par tests unitaires sur simulateur. **Validation physique des 11 boutons avec ce build non mesurée.** |
 | Restauration à la sortie | ✅ + 🟢 | Mappage usine et mode relus après arrêt du moteur ; test automatisé dédié. |
 | Applications élevées (UIPI), relance admin | 🟢 | Suspension du remap, reprise et relance `--wait-pid` testées sur simulateur. |
-| Macros étendues | 🟢 | 11 types d'étapes (clavier, raccourci, texte Unicode `KEYEVENTF_UNICODE`, pause, app, URL, PowerShell, clic, molette) ; validées en sérialisation et aperçu démo, non validées dans une application réelle. |
-| API RGB locale & signaux | 🟢 | Serveur HTTP loopback, auth par jeton, priorité/auto-expiration/restauration, 6 effets (`solid`/`blink`/`flash`/`pulse`/`wave`/`progress`) et CLI `DFWGHub signal` vérifiés en mode `--demo` ; rendu physique sur la souris à confirmer. |
-| Bascule par application | 🟢 | Détection de la fenêtre au premier plan et bascule couvertes par les tests. |
+| Macros étendues & enregistreur live | 🟢 | 11 types d'étapes, modes `Once`/`WhileHeld`/`Toggle`, capture de touche en 1 coup, explorateur natif `comdlg32` et enregistreur clavier/souris à hooks temporaires ; validés en tests unitaires et aperçu `--demo`, **non mesurés sur souris/applications réelles**. |
+| API RGB locale, signaux & automatisations | 🟢 | Serveur HTTP loopback, auth par jeton, priorité/restauration, micro coupé WASAPI (opt-in), flash LED palier DPI, alertes batterie LED, LIGHTSYNC par profil, Pomodoro `25/5`/`50/10`, raccourcis globaux `RegisterHotKey` et extrait Hook Claude Code ; vérifiés en tests unitaires et `--demo`, **rendu physique sur la souris non mesuré**. |
+| Bascule par application & titre de fenêtre | 🟢 | Détection fenêtre (`exe` + titre) et priorité `app+titre > titre > app > défaut` couvertes par tests unitaires ; import/export JSON portable (`ProfileBundle`) couvert par test de non-collision. |
+| Télémétrie batterie & testeur Hz/clics | 🟢 | Tampon circulaire 120 points, estimation d'autonomie par pente de décharge et testeur Hz/clics opt-in (0 % CPU hors test) intégrés et vérifiés en `--demo`. |
 | Interface GPUI (7 onglets) | 🟢 | Chaque onglet ouvert et capturé en démo ; interactions testées par automatisation. |
 | Zone de notification, icône batterie | 🟢 | Fermer/rouvrir sans fuite (6 cycles), pause, quitter, dessin GDI de la pastille testés sous Windows 11 ; l'affichage surécran réel dépend de la lecture batterie du matériel. |
 | Mise à jour intégrée | 🟢 + réseau réel | API GitHub réelle (dernière release, 404), téléchargement et remplacement testés ; cycle complet téléchargement → remplacement → redémarrage à valider sur une release publiée. |

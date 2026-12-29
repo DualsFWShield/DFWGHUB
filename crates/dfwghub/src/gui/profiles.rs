@@ -110,7 +110,13 @@ impl GHubApp {
                     )),
             )
             .child(muted(
-                "Compare la fenêtre active au champ « Application » (sans .exe) ; défaut sinon.",
+                match &shared.foreground_title {
+                    Some(title) if !title.is_empty() => format!(
+                        "Titre actif : « {} » — compare l'exécutable et/ou le titre (sous-chaîne).",
+                        super::ellipsize(title, 58)
+                    ),
+                    _ => "Compare la fenêtre active à « Application » et/ou « Titre de fenêtre » ; défaut sinon.".to_string(),
+                },
                 pal,
             ));
 
@@ -122,8 +128,14 @@ impl GHubApp {
             if profile.is_default() {
                 tags.push("défaut".to_string());
             }
-            if let Some(app) = profile.app_pattern() {
-                tags.push(format!("app : {app}"));
+            if profile.app_pattern().is_some() {
+                tags.push(format!("app : {}", profile.app_pattern().unwrap()));
+            }
+            if profile.title_pattern().is_some() {
+                tags.push(format!("titre : {}", profile.title_pattern().unwrap()));
+            }
+            if profile.rgb.is_some() {
+                tags.push("RGB".to_string());
             }
             if let Some(dpi) = profile.dpi {
                 tags.push(format!("{dpi} DPI"));
@@ -250,6 +262,26 @@ impl GHubApp {
                             .tooltip("Supprime le profil sélectionné (le profil par défaut est protégé). Ses liaisons et réglages sont perdus.")
                             .on_click(cx.listener(|this, _, _, cx| this.remove_selected_profile(cx))),
                     ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        control_button("profile-export")
+                            .ghost()
+                            .icon(icon("download"))
+                            .label("Exporter JSON")
+                            .on_click(cx.listener(|this, _, _, cx| this.export_bundle_dialog(cx))),
+                    )
+                    .child(
+                        control_button("profile-import")
+                            .ghost()
+                            .icon(icon("upload"))
+                            .label("Importer JSON")
+                            .on_click(cx.listener(|this, _, _, cx| this.import_bundle_dialog(cx))),
+                    ),
             );
 
         // ---------- Colonne droite : éditeur du profil sélectionné ----------
@@ -324,11 +356,19 @@ impl GHubApp {
                 if self.profile_edit_key != existing.name {
                     self.profile_edit_key = existing.name.clone();
                     self.profile_app_edit = existing.app.clone().unwrap_or_default();
+                    self.profile_title_edit = existing.window_title.clone().unwrap_or_default();
                     self.profile_ss_gen += 1;
                     self.set_input_if_changed(
                         "profile_app",
                         self.profile_app_edit.clone(),
                         "ex. game.exe — vide = manuel",
+                        window,
+                        cx,
+                    );
+                    self.set_input_if_changed(
+                        "profile_title",
+                        self.profile_title_edit.clone(),
+                        "ex. YouTube, Blender — vide = ignoré",
                         window,
                         cx,
                     );
@@ -359,20 +399,42 @@ impl GHubApp {
                     window,
                     cx,
                 );
-                col = col.child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_body()
-                                .text_color(pal.text_muted)
-                                .child("Application associée :"),
-                        )
-                        .child(div().w(px(220.)).child(control_input(&app_input))),
+                let title_input = self.input(
+                    "profile_title",
+                    self.profile_title_edit.clone(),
+                    "ex. YouTube, Blender — vide = ignoré",
+                    window,
+                    cx,
                 );
+                col = col
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_body()
+                                    .text_color(pal.text_muted)
+                                    .child("Application associée :"),
+                            )
+                            .child(div().flex_1().min_w(px(200.)).child(control_input(&app_input))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_body()
+                                    .text_color(pal.text_muted)
+                                    .child("Titre de fenêtre (contient) :"),
+                            )
+                            .child(div().flex_1().min_w(px(220.)).child(control_input(&title_input))),
+                    );
                 if let Some(app) = existing.app_pattern() {
                     col = col.child(muted(
                         format!(
@@ -513,6 +575,29 @@ impl GHubApp {
                     }
                     col = col.child(slider_row);
                 }
+
+                // --- Forcer l'éclairage LIGHTSYNC ---
+                let mut rgb_row = h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        toggle("profile-force-rgb", existing.rgb.is_some())
+                            .label("Forcer LIGHTSYNC")
+                            .on_click(Self::on_switch(cx, |this, enabled, _window, cx| {
+                                this.toggle_profile_rgb(enabled, cx)
+                            })),
+                    );
+                if existing.rgb.is_some() {
+                    rgb_row = rgb_row.child(
+                        control_button("profile-rgb-capture")
+                            .outline()
+                            .label("Capturer l'éclairage actuel")
+                            .on_click(cx.listener(|this, _, _, cx| this.capture_profile_rgb(cx))),
+                    );
+                }
+                col = col.child(rgb_row);
 
                 col = col
                     .child(widgets::divider(pal))

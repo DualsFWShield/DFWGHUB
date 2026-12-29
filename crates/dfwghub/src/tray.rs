@@ -13,6 +13,8 @@ pub enum TrayEvent {
     Open,
     ToggleRemap,
     Quit,
+    HotkeyClearSignal,
+    HotkeyNextProfile,
 }
 
 static EVENTS: Mutex<VecDeque<TrayEvent>> = Mutex::new(VecDeque::new());
@@ -177,6 +179,45 @@ mod imp {
     /// Message envoyé par une seconde instance lancée (ex. raccourci Bureau)
     /// pour réveiller la fenêtre de l'instance déjà active (`0x8004`).
     pub(super) const WM_TRAY_OPEN: u32 = WM_APP + 4;
+    const WM_TRAY_HOTKEYS: u32 = WM_APP + 5;
+    const WM_HOTKEY: u32 = 0x0312;
+    const HOTKEY_CLEAR_SIGNAL_ID: i32 = 1;
+    const HOTKEY_NEXT_PROFILE_ID: i32 = 2;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterHotKey(hwnd: HWND, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: HWND, id: i32) -> i32;
+    }
+
+    static HK_CLEAR_SIGNAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static HK_NEXT_PROFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn pack_hotkey(hk: Option<(u32, u32)>) -> u64 {
+        match hk {
+            Some((mods, vk)) => ((mods as u64) << 32) | (vk as u64),
+            None => 0,
+        }
+    }
+
+    fn unpack_hotkey(packed: u64) -> Option<(u32, u32)> {
+        if packed == 0 {
+            None
+        } else {
+            Some(((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32))
+        }
+    }
+
+    unsafe fn sync_hotkeys_on_tray_thread(hwnd: HWND) {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_CLEAR_SIGNAL_ID);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_NEXT_PROFILE_ID);
+        if let Some((mods, vk)) = unpack_hotkey(HK_CLEAR_SIGNAL.load(Ordering::SeqCst)) {
+            let _ = RegisterHotKey(hwnd, HOTKEY_CLEAR_SIGNAL_ID, mods, vk);
+        }
+        if let Some((mods, vk)) = unpack_hotkey(HK_NEXT_PROFILE.load(Ordering::SeqCst)) {
+            let _ = RegisterHotKey(hwnd, HOTKEY_NEXT_PROFILE_ID, mods, vk);
+        }
+    }
     const MENU_OPEN: u32 = 1;
     const MENU_TOGGLE: u32 = 2;
     const MENU_QUIT: u32 = 3;
@@ -618,11 +659,25 @@ mod imp {
                 open_from_tray();
                 0
             }
+            WM_TRAY_HOTKEYS => {
+                sync_hotkeys_on_tray_thread(hwnd);
+                0
+            }
+            WM_HOTKEY => {
+                match wparam as i32 {
+                    HOTKEY_CLEAR_SIGNAL_ID => push_event(TrayEvent::HotkeyClearSignal),
+                    HOTKEY_NEXT_PROFILE_ID => push_event(TrayEvent::HotkeyNextProfile),
+                    _ => {}
+                }
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_CLEAR_SIGNAL_ID);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_NEXT_PROFILE_ID);
                 KillTimer(hwnd, TIMER_RETRY_ICON);
                 ICON_INSTALLED.store(false, Ordering::SeqCst);
                 remove_icon(hwnd);
@@ -709,6 +764,7 @@ mod imp {
             let taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             TASKBAR_CREATED.store(taskbar, Ordering::SeqCst);
             TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
+            sync_hotkeys_on_tray_thread(hwnd);
             let _ = reply.send(Ok(()));
 
             let mut message: MSG = zeroed();
@@ -810,6 +866,23 @@ mod imp {
         }
     }
 
+    /// Enregistre ou retire les raccourcis clavier globaux sur le thread de notification.
+    pub fn set_hotkeys(clear_sig: Option<(u32, u32)>, next_prof: Option<(u32, u32)>) {
+        let p_clear = pack_hotkey(clear_sig);
+        let p_next = pack_hotkey(next_prof);
+        let changed = HK_CLEAR_SIGNAL.swap(p_clear, Ordering::SeqCst) != p_clear
+            || HK_NEXT_PROFILE.swap(p_next, Ordering::SeqCst) != p_next;
+        if !changed {
+            return;
+        }
+        let hwnd = TRAY_HWND.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_TRAY_HOTKEYS, 0, 0);
+            }
+        }
+    }
+
     /// Demande au thread de notification de retirer l'icône et de s'arrêter.
     pub fn close_tray_window() {
         let hwnd = TRAY_HWND.load(Ordering::SeqCst) as HWND;
@@ -851,13 +924,15 @@ mod imp {
         false
     }
 
+    pub fn set_hotkeys(_clear_sig: Option<(u32, u32)>, _next_prof: Option<(u32, u32)>) {}
+
     pub fn close_tray_window() {
         QUITTING.store(true, Ordering::SeqCst);
     }
 }
 
 pub use imp::{
-    focus_existing_instance, hwnd_of, is_instance_running, set_battery, set_state,
+    focus_existing_instance, hwnd_of, is_instance_running, set_battery, set_hotkeys, set_state,
     show_main_window, start,
 };
 

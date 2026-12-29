@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
@@ -9,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::devops::{discover_devices, ManagedDevice};
 use crate::model::{
-    self, Binding, Config, MacroDef, RgbAnimationKind, RgbMode, RgbPresetEffect, RgbSetting,
-    RgbSignal, SignalEffect, DEFAULT_PROFILE,
+    self, Binding, Config, MacroDef, MacroPlayMode, RgbAnimationKind, RgbMode, RgbPresetEffect,
+    RgbSetting, RgbSignal, SignalEffect, DEFAULT_PROFILE,
 };
 use crate::platform::{self, MouseButton};
 use crate::rgb_live;
@@ -92,6 +93,31 @@ impl Default for RgbApiStatus {
     }
 }
 
+/// Échantillon de batterie pour l'historique et l'estimation d'autonomie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatterySample {
+    pub ts_secs: u64,
+    pub pct: u8,
+    pub charging: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PomodoroPhase {
+    Work,
+    Break,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PomodoroStatus {
+    pub phase: PomodoroPhase,
+    pub remaining_secs: u32,
+    pub total_secs: u32,
+}
+
+const MAX_BATTERY_HISTORY: usize = 120;
+const MIC_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(220);
+
 /// État partagé entre le moteur et l'interface (ou la commande run).
 #[derive(Debug, Clone)]
 pub struct SharedState {
@@ -102,6 +128,7 @@ pub struct SharedState {
     pub phase: EnginePhase,
     pub active_profile: String,
     pub foreground_exe: Option<String>,
+    pub foreground_title: Option<String>,
     pub hooks_active: bool,
     pub hooks_error: Option<String>,
     /// Remap universel actif (mode hôte + espion 0x8110 : les 11 boutons sont pilotés).
@@ -114,6 +141,16 @@ pub struct SharedState {
     /// réinjectés (exécutée en administrateur) : le remap universel est
     /// suspendu tant qu'elle garde le focus.
     pub remap_suspended: Option<String>,
+    /// Vrai tant qu'un bouton G-Shift est maintenu (couche 2 active).
+    pub gshift_active: bool,
+    /// État muet du micro Windows (uniquement renseigné quand la veille micro est active).
+    pub mic_muted: Option<bool>,
+    /// Historique récent de batterie (périphérique 0).
+    pub battery_history: VecDeque<BatterySample>,
+    /// Estimation d'autonomie restante en heures (d'après la pente de décharge).
+    pub battery_estimate_hours: Option<f32>,
+    /// Minuteur Pomodoro intégré (optionnel).
+    pub pomodoro: Option<PomodoroStatus>,
     /// Signal RGB externe actuellement prioritaire (API HTTP / CLI / agent IA).
     pub active_signal: Option<ActiveSignalInfo>,
     /// État du serveur HTTP local de l'API RGB.
@@ -145,12 +182,18 @@ impl SharedState {
             phase: EnginePhase::Discovering,
             active_profile,
             foreground_exe: None,
+            foreground_title: None,
             hooks_active: false,
             hooks_error: None,
             remap_active: false,
             remap_device: None,
             remap_error: None,
             remap_suspended: None,
+            gshift_active: false,
+            mic_muted: None,
+            battery_history: VecDeque::new(),
+            battery_estimate_hours: None,
+            pomodoro: None,
             active_signal: None,
             rgb_api_status: RgbApiStatus::default(),
             #[cfg(test)]
@@ -184,7 +227,13 @@ pub enum Command {
     /// Arrête le moteur après avoir rendu le matériel (remap universel désactivé).
     Shutdown,
     UpdateConfig(Box<Config>),
+    #[allow(dead_code)]
     ForegroundExe(String),
+    ForegroundWindow { exe: String, title: String },
+    /// Démarre un minuteur Pomodoro avec alerte RGB en fin de phase.
+    StartPomodoro { work_mins: u16, break_mins: u16 },
+    /// Arrête le minuteur Pomodoro actif.
+    StopPomodoro,
     /// Vrai quand l'application au premier plan refuse les clics réinjectés
     /// (processus plus élevé que DFWGHub) : le remap universel est suspendu.
     InjectionBlocked(bool),
@@ -295,6 +344,11 @@ pub fn spawn(demo: bool, mut config: Config) -> EngineHandle {
                 rgb_restore_onboard: HashMap::new(),
                 user_forced_onboard: HashSet::new(),
                 fg_blocks_injection: false,
+                mic_monitor: rgb_live::MicMuteMonitor::default(),
+                last_mic_muted: None,
+                last_low_bat_alert: None,
+                full_bat_alerted: false,
+                pomodoro: None,
                 done: worker_done,
             };
             worker.run(rx);
@@ -343,8 +397,38 @@ struct Worker {
     /// Application au premier plan plus élevée que DFWGHub : le remap
     /// universel reste suspendu (les boutons suivent leur action native).
     fg_blocks_injection: bool,
+    /// Moniteur paresseux d'état muet du micro Windows (interrogé uniquement si activé).
+    mic_monitor: rgb_live::MicMuteMonitor,
+    last_mic_muted: Option<bool>,
+    last_low_bat_alert: Option<Instant>,
+    full_bat_alerted: bool,
+    pomodoro: Option<ActivePomodoro>,
     /// Signalé quand la boucle s'achève et que le matériel a été rendu.
     done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct ActivePomodoro {
+    phase: PomodoroPhase,
+    break_secs: u32,
+    total_secs: u32,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum PendingGesture {
+    /// Bouton maintenu avant expiration de `hold_ms`.
+    Holding {
+        pressed_at: Instant,
+        hold_ms: u32,
+        tap: Binding,
+        hold: Option<Binding>,
+        double_tap: Option<Binding>,
+    },
+    /// Relâché une première fois : on attend un éventuel second clic dans `DOUBLE_TAP_WINDOW`.
+    AwaitingDouble {
+        released_at: Instant,
+        tap: Binding,
+    },
 }
 
 /// Mode à restaurer sur le périphérique quand le remap universel s'arrête.
@@ -363,6 +447,9 @@ enum HeldAction {
     Key { vk: u16, ctrl: bool, alt: bool, shift: bool, win: bool },
     Mouse(MouseButton),
     DpiShift,
+    GShift,
+    /// Garde une macro `WhileHeld` active jusqu'au relâchement.
+    MacroHeld(Arc<AtomicBool>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,6 +499,12 @@ struct RemapSession {
     prev_mask: u16,
     /// Actions actuellement maintenues, par emplacement.
     held: BTreeMap<u8, HeldAction>,
+    /// Vrai tant qu'un bouton G-Shift est enfoncé (couche 2 active).
+    gshift_active: bool,
+    /// Gestes multi-actions en attente (appui long / double-clic).
+    pending_gestures: HashMap<u8, PendingGesture>,
+    /// Drapeaux d'arrêt des macros en mode `Toggle`, indexés par `macro_id`.
+    toggled_macros: HashMap<String, Arc<AtomicBool>>,
     /// DPI à restaurer quand le maintenir DPI Shift est relâché.
     shift_saved_dpi: Option<u16>,
 }
@@ -457,11 +550,28 @@ impl Worker {
         let mut next_battery_poll = Instant::now() + BATTERY_POLL_INTERVAL;
         let mut next_rgb_tick = Instant::now() + RGB_LIVE_INTERVAL;
         let mut next_rgb_watchdog = Instant::now() + RGB_WATCHDOG_INTERVAL;
+        let mut next_mic_poll = Instant::now() + MIC_POLL_INTERVAL;
+        let mut next_pomo_tick = Instant::now() + Duration::from_secs(1);
         'commands: loop {
             let now = Instant::now();
             if now >= next_battery_poll {
                 next_battery_poll = now + BATTERY_POLL_INTERVAL;
                 self.refresh_batteries();
+            }
+            if self.config.rgb_mic_mute_enabled && now >= next_mic_poll {
+                next_mic_poll = now + MIC_POLL_INTERVAL;
+                self.tick_mic_mute();
+            }
+            if self.pomodoro.is_some() && now >= next_pomo_tick {
+                next_pomo_tick = now + Duration::from_secs(1);
+                self.tick_pomodoro();
+            }
+            if self
+                .remap
+                .as_ref()
+                .is_some_and(|s| !s.pending_gestures.is_empty())
+            {
+                self.tick_gestures();
             }
             if !self.rgb_signals.is_empty() && now >= next_rgb_tick {
                 next_rgb_tick = now + RGB_LIVE_INTERVAL;
@@ -604,10 +714,14 @@ impl Worker {
         self.devices = devices;
         self.manual_dpi_stage.clear();
         let count = snapshots.len();
+        let initial_bat = snapshots.first().and_then(|s| s.battery.clone());
         {
             let mut shared = self.shared.lock().unwrap();
             shared.snapshots = snapshots;
             shared.phase = EnginePhase::Ready;
+        }
+        if let Some(info) = initial_bat {
+            self.record_battery_sample(&info);
         }
         if count == 0 {
             self.log(
@@ -655,17 +769,193 @@ impl Worker {
             }
         }
         if !fresh.is_empty() {
-            let mut shared = self.shared.lock().unwrap();
-            for (index, info) in fresh {
-                if let Some(snapshot) = shared.snapshots.get_mut(index) {
-                    if snapshot.battery.as_ref() != Some(&info) {
-                        snapshot.battery = Some(info);
+            let mut dev0_bat = None;
+            {
+                let mut shared = self.shared.lock().unwrap();
+                for (index, info) in fresh {
+                    if index == 0 {
+                        dev0_bat = Some(info.clone());
+                    }
+                    if let Some(snapshot) = shared.snapshots.get_mut(index) {
+                        if snapshot.battery.as_ref() != Some(&info) {
+                            snapshot.battery = Some(info);
+                        }
                     }
                 }
+            }
+            if let Some(info) = dev0_bat {
+                self.record_battery_sample(&info);
+                self.check_battery_alerts(&info);
             }
         }
         for idx in 0..self.devices.len() {
             self.ensure_report_rate(idx, false);
+        }
+    }
+
+    fn record_battery_sample(&mut self, info: &BatteryInfo) {
+        let Some(pct) = info.percentage else {
+            return;
+        };
+        let ts_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut shared = self.shared.lock().unwrap();
+        let should_push = shared
+            .battery_history
+            .back()
+            .is_none_or(|last| last.pct != pct || last.charging != info.charging || ts_secs >= last.ts_secs + 60);
+        if should_push {
+            shared.battery_history.push_back(BatterySample {
+                ts_secs,
+                pct,
+                charging: info.charging,
+            });
+            while shared.battery_history.len() > MAX_BATTERY_HISTORY {
+                shared.battery_history.pop_front();
+            }
+        }
+        shared.battery_estimate_hours = estimate_battery_hours(&shared.battery_history);
+    }
+
+    fn check_battery_alerts(&mut self, info: &BatteryInfo) {
+        let Some(pct) = info.percentage else {
+            return;
+        };
+        if !info.charging {
+            self.full_bat_alerted = false;
+        }
+        if !self.config.rgb_battery_alerts {
+            return;
+        }
+        let now = Instant::now();
+        if !info.charging && pct <= 15 {
+            let cooldown_ok = self
+                .last_low_bat_alert
+                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(300));
+            if cooldown_ok {
+                self.last_low_bat_alert = Some(now);
+                self.op_set_rgb_signal(RgbSignal {
+                    id: "sys_battery_low".into(),
+                    source: "batterie".into(),
+                    label: Some(format!("Batterie faible ({pct} %)")),
+                    color: [255, 28, 28],
+                    secondary_color: Some([0, 0, 0]),
+                    effect: SignalEffect::Flash,
+                    speed_ms: 500,
+                    brightness: 100,
+                    duration_ms: Some(2_500),
+                    priority: 90,
+                    progress: None,
+                    leds: None,
+                });
+            }
+        } else if info.charging && pct == 100 && !self.full_bat_alerted {
+            self.full_bat_alerted = true;
+            self.op_set_rgb_signal(RgbSignal {
+                id: "sys_battery_full".into(),
+                source: "batterie".into(),
+                label: Some("Batterie chargée (100 %)".into()),
+                color: [0, 230, 80],
+                secondary_color: None,
+                effect: SignalEffect::Solid,
+                speed_ms: 500,
+                brightness: 90,
+                duration_ms: Some(4_000),
+                priority: 65,
+                progress: None,
+                leds: None,
+            });
+        }
+    }
+
+    fn tick_mic_mute(&mut self) {
+        let muted = self.mic_monitor.is_muted();
+        if muted == self.last_mic_muted {
+            return;
+        }
+        self.last_mic_muted = muted;
+        self.shared.lock().unwrap().mic_muted = muted;
+        if muted == Some(true) {
+            self.op_set_rgb_signal(RgbSignal {
+                id: "sys_mic_mute".into(),
+                source: "micro".into(),
+                label: Some("Micro coupé".into()),
+                color: [255, 25, 25],
+                secondary_color: None,
+                effect: SignalEffect::Solid,
+                speed_ms: 500,
+                brightness: 95,
+                duration_ms: None,
+                priority: 35,
+                progress: None,
+                leds: None,
+            });
+        } else {
+            self.op_clear_rgb_signal(Some("sys_mic_mute".into()));
+        }
+    }
+
+    fn tick_pomodoro(&mut self) {
+        let now = Instant::now();
+        let Some(pomo) = self.pomodoro.as_mut() else {
+            return;
+        };
+        if now >= pomo.deadline {
+            match pomo.phase {
+                PomodoroPhase::Work => {
+                    let break_secs = pomo.break_secs.max(60);
+                    pomo.phase = PomodoroPhase::Break;
+                    pomo.total_secs = break_secs;
+                    pomo.deadline = now + Duration::from_secs(break_secs as u64);
+                    self.shared.lock().unwrap().pomodoro = Some(PomodoroStatus {
+                        phase: PomodoroPhase::Break,
+                        remaining_secs: break_secs,
+                        total_secs: break_secs,
+                    });
+                    self.op_set_rgb_signal(RgbSignal {
+                        id: "sys_pomodoro".into(),
+                        source: "pomodoro".into(),
+                        label: Some("Pause Pomodoro !".into()),
+                        color: [0, 230, 80],
+                        secondary_color: Some([0, 60, 20]),
+                        effect: SignalEffect::Pulse,
+                        speed_ms: 800,
+                        brightness: 100,
+                        duration_ms: Some(6_000),
+                        priority: 85,
+                        progress: None,
+                        leds: None,
+                    });
+                }
+                PomodoroPhase::Break => {
+                    self.pomodoro = None;
+                    self.shared.lock().unwrap().pomodoro = None;
+                    self.op_set_rgb_signal(RgbSignal {
+                        id: "sys_pomodoro".into(),
+                        source: "pomodoro".into(),
+                        label: Some("Reprise Pomodoro !".into()),
+                        color: [0, 229, 255],
+                        secondary_color: None,
+                        effect: SignalEffect::Flash,
+                        speed_ms: 600,
+                        brightness: 100,
+                        duration_ms: Some(5_000),
+                        priority: 85,
+                        progress: None,
+                        leds: None,
+                    });
+                }
+            }
+        } else {
+            let rem = pomo.deadline.duration_since(now).as_secs() as u32;
+            let status = PomodoroStatus {
+                phase: pomo.phase,
+                remaining_secs: rem,
+                total_secs: pomo.total_secs,
+            };
+            self.shared.lock().unwrap().pomodoro = Some(status);
         }
     }
 
@@ -675,7 +965,33 @@ impl Worker {
             Command::Shutdown => {}
             Command::Refresh => self.rescan(),
             Command::UpdateConfig(config) => self.update_config(*config),
-            Command::ForegroundExe(exe) => self.handle_foreground(exe),
+            Command::ForegroundExe(exe) => self.handle_foreground(exe, String::new()),
+            Command::ForegroundWindow { exe, title } => self.handle_foreground(exe, title),
+            Command::StartPomodoro { work_mins, break_mins } => {
+                let work_secs = (work_mins.clamp(1, 180) as u32) * 60;
+                let break_secs = (break_mins.clamp(1, 60) as u32) * 60;
+                self.pomodoro = Some(ActivePomodoro {
+                    phase: PomodoroPhase::Work,
+                    break_secs,
+                    total_secs: work_secs,
+                    deadline: Instant::now() + Duration::from_secs(work_secs as u64),
+                });
+                self.shared.lock().unwrap().pomodoro = Some(PomodoroStatus {
+                    phase: PomodoroPhase::Work,
+                    remaining_secs: work_secs,
+                    total_secs: work_secs,
+                });
+                self.log(
+                    LogLevel::Info,
+                    format!("Pomodoro démarré : {work_mins} min travail / {break_mins} min pause."),
+                );
+            }
+            Command::StopPomodoro => {
+                self.pomodoro = None;
+                self.shared.lock().unwrap().pomodoro = None;
+                self.op_clear_rgb_signal(Some("sys_pomodoro".into()));
+                self.log(LogLevel::Info, "Pomodoro arrêté.");
+            }
             Command::InjectionBlocked(blocked) => self.set_injection_blocked(blocked),
             Command::HostAction(action) => self.host_action(action),
             #[cfg(test)]
@@ -725,27 +1041,41 @@ impl Worker {
         // Active, met à jour ou arrête le remap universel selon l'interrupteur
         // « Activer les remappings » (les liaisons sont relues à chaque appui).
         self.sync_remap();
+        if !self.config.rgb_mic_mute_enabled && self.last_mic_muted.is_some() {
+            self.last_mic_muted = None;
+            self.shared.lock().unwrap().mic_muted = None;
+            self.op_clear_rgb_signal(Some("sys_mic_mute".into()));
+        }
         if self.config.auto_switch {
-            let current = self.shared.lock().unwrap().foreground_exe.clone();
-            if let Some(exe) = current {
-                self.handle_foreground(exe);
+            let (exe, title) = {
+                let s = self.shared.lock().unwrap();
+                (s.foreground_exe.clone(), s.foreground_title.clone().unwrap_or_default())
+            };
+            if let Some(exe) = exe {
+                self.handle_foreground(exe, title);
             }
         }
     }
 
-    fn handle_foreground(&mut self, exe: String) {
+    fn handle_foreground(&mut self, exe: String, title: String) {
         {
             let mut shared = self.shared.lock().unwrap();
             shared.foreground_exe = Some(exe.clone());
+            shared.foreground_title = (!title.is_empty()).then(|| title.clone());
         }
         if !self.config.auto_switch {
             return;
         }
-        let profile_name = self.config.profile_for_exe(&exe).name.clone();
+        let profile_name = self.config.profile_for_window(&exe, &title).name.clone();
         if profile_name != self.active_profile {
+            let ctx = if title.is_empty() {
+                exe
+            } else {
+                format!("{exe} ({title})")
+            };
             self.log(
                 LogLevel::Info,
-                format!("Application au premier plan : {exe} → profil « {profile_name} »"),
+                format!("Fenêtre active : {ctx} → profil « {profile_name} »"),
             );
             self.switch_profile(&profile_name, true);
         }
@@ -838,6 +1168,26 @@ impl Worker {
         if let Some(shift) = profile.smart_shift {
             self.op_set_smart_shift(device, shift.mode, shift.threshold);
             applied += 1;
+        }
+        let win_lighting_active = !self.demo
+            && crate::rgb_live::windows_dynamic_lighting_enabled() == Some(true);
+        if !win_lighting_active {
+            if let Some(setting) = profile.rgb.filter(|s| s.enabled) {
+                self.op_apply_rgb(device, setting);
+                applied += 1;
+            } else if let Some(key) = self.devices.get(device).map(|d| d.descriptor.key()) {
+                if let Some(default_rgb) = self
+                    .config
+                    .devices
+                    .get(&key)
+                    .and_then(|d| d.rgb)
+                    .filter(|s| s.enabled)
+                {
+                    if self.rgb_active.get(&device) != Some(&default_rgb) {
+                        self.op_apply_rgb(device, default_rgb);
+                    }
+                }
+            }
         }
         if applied == 0 {
             self.log(
@@ -940,6 +1290,30 @@ impl Worker {
         };
         self.manual_dpi_stage.insert(0, next);
         self.op_set_dpi(0, stages[next]);
+        let (flash_enabled, color) = self
+            .config
+            .devices
+            .get(&key)
+            .map(|settings| (settings.dpi_flash_enabled, settings.stage_color(next)))
+            .unwrap_or((false, model::DEFAULT_DPI_STAGE_COLORS[0]));
+        let win_lighting_active = !self.demo
+            && crate::rgb_live::windows_dynamic_lighting_enabled() == Some(true);
+        if flash_enabled && !win_lighting_active {
+            self.op_set_rgb_signal(RgbSignal {
+                id: "dpi_flash".into(),
+                source: "dpi".into(),
+                label: Some(format!("{} DPI", stages[next])),
+                color,
+                secondary_color: None,
+                effect: SignalEffect::Solid,
+                speed_ms: 500,
+                brightness: 100,
+                duration_ms: Some(900),
+                priority: 85,
+                progress: None,
+                leds: None,
+            });
+        }
     }
 
     fn toggle_smart_shift(&mut self) {
@@ -1011,7 +1385,25 @@ impl Worker {
     /// en « défaut natif » qui a un canal HID standard reste direct ; tout le
     /// reste (remappé ou sans canal standard) est muet et lu par l'espion.
     fn current_plan(&self) -> ([u8; 11], u16) {
-        slots::plan(|slot| matches!(self.slot_binding(slot), Binding::Passthrough))
+        let gshift = self.remap.as_ref().is_some_and(|s| s.gshift_active);
+        slots::plan(|slot| {
+            let cid = slots::slot_cid(slot);
+            let normal_passthrough = self
+                .config
+                .profile(&self.active_profile)
+                .and_then(|p| p.buttons.get(&cid))
+                .is_none_or(|b| matches!(b, Binding::Passthrough));
+            if !gshift {
+                normal_passthrough
+            } else {
+                let gshift_passthrough = self
+                    .config
+                    .profile(&self.active_profile)
+                    .and_then(|p| p.gshift_buttons.get(&cid))
+                    .is_none_or(|b| matches!(b, Binding::Passthrough));
+                normal_passthrough && gshift_passthrough
+            }
+        })
     }
 
     fn activate_remap(&mut self, device: usize, spy_index: u8) {
@@ -1089,6 +1481,9 @@ impl Worker {
             filter_mask,
             prev_mask: 0,
             held: BTreeMap::new(),
+            gshift_active: false,
+            pending_gestures: HashMap::new(),
+            toggled_macros: HashMap::new(),
             shift_saved_dpi: None,
         });
         self.log(
@@ -1243,9 +1638,17 @@ impl Worker {
 
     fn slot_binding(&self, slot: u8) -> Binding {
         let cid = slots::slot_cid(slot);
-        self.config
-            .profile(&self.active_profile)
-            .and_then(|profile| profile.buttons.get(&cid))
+        let Some(profile) = self.config.profile(&self.active_profile) else {
+            return Binding::Passthrough;
+        };
+        if self.remap.as_ref().is_some_and(|s| s.gshift_active) {
+            if let Some(binding) = profile.gshift_buttons.get(&cid) {
+                return binding.clone();
+            }
+        }
+        profile
+            .buttons
+            .get(&cid)
             .cloned()
             .unwrap_or(Binding::Passthrough)
     }
@@ -1258,27 +1661,56 @@ impl Worker {
             .unwrap_or("Bouton")
     }
 
-    /// Appui sur un emplacement : applique la liaison du profil actif.
-    fn press_slot(&mut self, slot: u8) {
-        // Un emplacement hors du plan courant (canal HID direct) n'est jamais
-        // traité par le moteur, même si une notification de l'espion arrive
-        // pendant la transition d'un plan à l'autre.
-        let Some(planned) = self.remap.as_ref().and_then(|session| {
-            let bit = logi_hid::spy_slot_bit(slot)?;
-            if session.filter_mask & bit == 0 {
-                None
-            } else {
-                Some(session.held.contains_key(&slot))
+    fn tick_gestures(&mut self) {
+        let now = Instant::now();
+        let mut fire_hold: Vec<(u8, Binding)> = Vec::new();
+        let mut fire_tap: Vec<(u8, Binding)> = Vec::new();
+        if let Some(session) = self.remap.as_mut() {
+            let slots_list: Vec<u8> = session.pending_gestures.keys().copied().collect();
+            for slot in slots_list {
+                let state = session.pending_gestures.get(&slot).cloned();
+                match state {
+                    Some(PendingGesture::Holding {
+                        pressed_at,
+                        hold_ms,
+                        hold,
+                        ..
+                    }) => {
+                        if now.duration_since(pressed_at).as_millis() as u32 >= hold_ms {
+                            session.pending_gestures.remove(&slot);
+                            if let Some(action) = hold {
+                                fire_hold.push((slot, action));
+                            }
+                        }
+                    }
+                    Some(PendingGesture::AwaitingDouble { released_at, tap }) => {
+                        if now.duration_since(released_at) >= DOUBLE_TAP_WINDOW {
+                            session.pending_gestures.remove(&slot);
+                            fire_tap.push((slot, tap));
+                        }
+                    }
+                    None => {}
+                }
             }
-        }) else {
-            return;
-        };
-        if planned {
-            return;
         }
-        let binding = self.slot_binding(slot);
+        for (slot, binding) in fire_hold {
+            self.execute_binding(slot, binding, true);
+        }
+        for (slot, binding) in fire_tap {
+            self.execute_binding(slot, binding, false);
+        }
+    }
+
+    fn execute_binding(&mut self, slot: u8, binding: Binding, is_held: bool) {
         match binding {
-            Binding::Passthrough => self.passthrough_slot(slot, true),
+            Binding::Passthrough => {
+                if is_held {
+                    self.passthrough_slot(slot, true);
+                } else {
+                    self.passthrough_slot(slot, true);
+                    self.passthrough_slot(slot, false);
+                }
+            }
             Binding::Disabled => {}
             Binding::Key {
                 key,
@@ -1297,31 +1729,97 @@ impl Worker {
                     );
                     return;
                 };
-                if let Some(session) = self.remap.as_mut() {
-                    session
-                        .held
-                        .insert(slot, HeldAction::Key { vk, ctrl, alt, shift, win });
+                if is_held {
+                    if let Some(session) = self.remap.as_mut() {
+                        session
+                            .held
+                            .insert(slot, HeldAction::Key { vk, ctrl, alt, shift, win });
+                    }
+                    platform::send_chord(vk, ctrl, alt, shift, win, true);
+                } else {
+                    thread::spawn(move || {
+                        platform::send_chord(vk, ctrl, alt, shift, win, true);
+                        thread::sleep(Duration::from_millis(25));
+                        platform::send_chord(vk, ctrl, alt, shift, win, false);
+                    });
                 }
-                platform::send_chord(vk, ctrl, alt, shift, win, true);
             }
             Binding::Macro { macro_id } => {
-                let steps = self
+                let Some(macro_def) = self
                     .config
                     .macros
                     .iter()
                     .find(|m| m.id == macro_id)
-                    .map(|m| m.steps.clone())
-                    .unwrap_or_default();
-                if steps.is_empty() {
+                    .cloned()
+                else {
                     self.log(
                         LogLevel::Warn,
-                        format!("{} : macro « {macro_id} » vide ou introuvable.", Self::slot_name(slot)),
+                        format!(
+                            "{} : macro « {macro_id} » introuvable.",
+                            Self::slot_name(slot)
+                        ),
+                    );
+                    return;
+                };
+                if macro_def.steps.is_empty() {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("{} : macro « {macro_id} » vide.", Self::slot_name(slot)),
                     );
                     return;
                 }
-                thread::spawn(move || {
-                    let _ = platform::run_macro(&steps);
-                });
+                let steps = macro_def.steps;
+                match macro_def.play_mode {
+                    MacroPlayMode::Once => {
+                        thread::spawn(move || {
+                            let _ = platform::run_macro(&steps);
+                        });
+                    }
+                    MacroPlayMode::WhileHeld => {
+                        if !is_held {
+                            thread::spawn(move || {
+                                let _ = platform::run_macro(&steps);
+                            });
+                            return;
+                        }
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let stop_bg = Arc::clone(&stop);
+                        if let Some(session) = self.remap.as_mut() {
+                            session.held.insert(slot, HeldAction::MacroHeld(stop));
+                        }
+                        thread::spawn(move || {
+                            while !stop_bg.load(Ordering::Relaxed) {
+                                let _ = platform::run_macro_cancellable(&steps, &stop_bg);
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        });
+                    }
+                    MacroPlayMode::Toggle => {
+                        let existing = self
+                            .remap
+                            .as_mut()
+                            .and_then(|s| s.toggled_macros.remove(&macro_id));
+                        if let Some(flag) = existing {
+                            flag.store(true, Ordering::Relaxed);
+                            self.log(
+                                LogLevel::Info,
+                                format!("Macro « {macro_id} » arrêtée (bascule)."),
+                            );
+                        } else {
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let stop_bg = Arc::clone(&stop);
+                            if let Some(session) = self.remap.as_mut() {
+                                session.toggled_macros.insert(macro_id.clone(), stop);
+                            }
+                            thread::spawn(move || {
+                                while !stop_bg.load(Ordering::Relaxed) {
+                                    let _ = platform::run_macro_cancellable(&steps, &stop_bg);
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                            });
+                        }
+                    }
+                }
             }
             Binding::LaunchApp { path, args } => {
                 let name = Self::slot_name(slot);
@@ -1335,6 +1833,17 @@ impl Worker {
                     let _ = platform::launch_app(&path, &args);
                 });
             }
+            Binding::GShift => {
+                if is_held {
+                    if let Some(session) = self.remap.as_mut() {
+                        session.gshift_active = true;
+                        session.held.insert(slot, HeldAction::GShift);
+                    }
+                    self.shared.lock().unwrap().gshift_active = true;
+                    self.sync_plan();
+                }
+            }
+            Binding::MultiAction { .. } => {}
             Binding::DpiCycle => self.dpi_step(1),
             Binding::SmartShiftToggle => self.toggle_smart_shift(),
             Binding::ProfileNext => {
@@ -1344,8 +1853,92 @@ impl Worker {
         }
     }
 
+    /// Appui sur un emplacement : applique la liaison du profil actif.
+    fn press_slot(&mut self, slot: u8) {
+        let Some(planned) = self.remap.as_ref().and_then(|session| {
+            let bit = logi_hid::spy_slot_bit(slot)?;
+            if session.filter_mask & bit == 0 {
+                None
+            } else {
+                Some(session.held.contains_key(&slot))
+            }
+        }) else {
+            return;
+        };
+        if planned {
+            return;
+        }
+        let binding = self.slot_binding(slot);
+        if let Binding::MultiAction {
+            tap,
+            hold,
+            double_tap,
+            hold_ms,
+        } = binding
+        {
+            // Deuxième clic pendant la fenêtre de double-clic → déclenche double_tap.
+            let was_awaiting = self
+                .remap
+                .as_ref()
+                .is_some_and(|s| matches!(s.pending_gestures.get(&slot), Some(PendingGesture::AwaitingDouble { .. })));
+            if was_awaiting {
+                if let Some(session) = self.remap.as_mut() {
+                    session.pending_gestures.remove(&slot);
+                }
+                if let Some(dt) = double_tap {
+                    self.execute_binding(slot, *dt, false);
+                } else {
+                    self.execute_binding(slot, *tap, false);
+                }
+                return;
+            }
+            if hold.is_none() && double_tap.is_none() {
+                self.execute_binding(slot, *tap, true);
+                return;
+            }
+            if let Some(session) = self.remap.as_mut() {
+                session.pending_gestures.insert(
+                    slot,
+                    PendingGesture::Holding {
+                        pressed_at: Instant::now(),
+                        hold_ms: hold_ms.clamp(150, 2000),
+                        tap: *tap,
+                        hold: hold.map(|b| *b),
+                        double_tap: double_tap.map(|b| *b),
+                    },
+                );
+            }
+            return;
+        }
+        self.execute_binding(slot, binding, true);
+    }
+
     /// Relâchement d'un emplacement : annule l'action maintenue à l'appui.
     fn release_slot(&mut self, slot: u8) {
+        // Si un geste multi-action était en cours d'attente de maintien :
+        let pending = self
+            .remap
+            .as_mut()
+            .and_then(|session| session.pending_gestures.remove(&slot));
+        if let Some(PendingGesture::Holding {
+            tap, double_tap, ..
+        }) = pending
+        {
+            if double_tap.is_some() {
+                if let Some(session) = self.remap.as_mut() {
+                    session.pending_gestures.insert(
+                        slot,
+                        PendingGesture::AwaitingDouble {
+                            released_at: Instant::now(),
+                            tap,
+                        },
+                    );
+                }
+            } else {
+                self.execute_binding(slot, tap, false);
+            }
+            return;
+        }
         let Some(action) = self
             .remap
             .as_mut()
@@ -1356,7 +1949,7 @@ impl Worker {
         self.undo_held(action);
     }
 
-    /// Annule une action maintenue (relâche touche / bouton, restaure le DPI).
+    /// Annule une action maintenue (relâche touche / bouton, restaure le DPI / G-Shift).
     fn undo_held(&mut self, action: HeldAction) {
         match action {
             HeldAction::Key {
@@ -1370,6 +1963,14 @@ impl Worker {
                 platform::send_mouse_button(button, false);
             }
             HeldAction::DpiShift => self.release_dpi_shift(),
+            HeldAction::GShift => {
+                if let Some(session) = self.remap.as_mut() {
+                    session.gshift_active = false;
+                }
+                self.shared.lock().unwrap().gshift_active = false;
+                self.sync_plan();
+            }
+            HeldAction::MacroHeld(stop) => stop.store(true, Ordering::Relaxed),
         }
     }
 
@@ -1378,7 +1979,14 @@ impl Worker {
         let Some(session) = self.remap.as_mut() else {
             return;
         };
+        session.pending_gestures.clear();
+        session.gshift_active = false;
         let held = std::mem::take(&mut session.held);
+        let toggled = std::mem::take(&mut session.toggled_macros);
+        self.shared.lock().unwrap().gshift_active = false;
+        for (_, flag) in toggled {
+            flag.store(true, Ordering::Relaxed);
+        }
         for (_, action) in held {
             self.undo_held(action);
         }
@@ -2418,6 +3026,29 @@ impl Worker {
     }
 }
 
+/// Estime les heures restantes à partir de la pente de décharge hors charge.
+fn estimate_battery_hours(history: &VecDeque<BatterySample>) -> Option<f32> {
+    let last = history.back()?;
+    if last.charging {
+        return None;
+    }
+    let first_discharge = history
+        .iter()
+        .rev()
+        .take_while(|s| !s.charging)
+        .last()?;
+    let elapsed_secs = last.ts_secs.saturating_sub(first_discharge.ts_secs);
+    let drop_pct = first_discharge.pct.saturating_sub(last.pct);
+    if elapsed_secs < 300 || drop_pct < 2 {
+        return None;
+    }
+    let pct_per_hour = (drop_pct as f32) / (elapsed_secs as f32 / 3600.0);
+    if pct_per_hour <= 0.01 {
+        return None;
+    }
+    Some((last.pct as f32 / pct_per_hour).clamp(0.1, 250.0))
+}
+
 /// Rend un périphérique au firmware : espion arrêté, mappage usine des
 /// emplacements (1, 2, … 11), puis mode d'origine (hôte ou embarqué).
 /// Renvoie la liste des erreurs rencontrées (chaque étape est tentée).
@@ -2618,8 +3249,7 @@ mod tests {
             model::DeviceSettings {
                 dpi_stages: vec![800, 1600, 3200],
                 dpi_cycle: true,
-                report_rate_hz: None,
-                rgb: None,
+                ..model::DeviceSettings::default()
             },
         );
         let mut other = Profile::default_profile();
@@ -2685,8 +3315,7 @@ mod tests {
             model::DeviceSettings {
                 dpi_stages: vec![800, 1600, 3200],
                 dpi_cycle: true,
-                report_rate_hz: None,
-                rgb: None,
+                ..model::DeviceSettings::default()
             },
         );
         let mut main = Profile::default_profile();
@@ -2985,8 +3614,7 @@ mod tests {
             model::DeviceSettings {
                 dpi_stages: vec![800, 1600, 3200],
                 dpi_cycle: false,
-                report_rate_hz: None,
-                rgb: None,
+                ..model::DeviceSettings::default()
             },
         );
         config.routing_enabled = true;
@@ -3133,6 +3761,127 @@ mod tests {
             s.active_signal.is_none()
                 && s.snapshots[0].rgb.as_ref().and_then(|r| r.live_leds) == Some(normal_leds)
         }));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn gshift_layer_overrides_buttons_while_held() {
+        let mut config = Config::default();
+        config.routing_enabled = true;
+        let main = config.profile_mut(DEFAULT_PROFILE).unwrap();
+        // Pavé G (slot 5, 0x00C3, bit 0x0010) -> G-Shift
+        main.buttons.insert(0x00C3, Binding::GShift);
+        // G8 (slot 10, 0x00C5, bit 0x0200) -> en G-Shift: ProfileNext
+        let mut other = Profile::default_profile();
+        other.name = "Couche2".into();
+        config.add_profile(other);
+        config
+            .profile_mut(DEFAULT_PROFILE)
+            .unwrap()
+            .gshift_buttons
+            .insert(0x00C5, Binding::ProfileNext);
+
+        let handle = ready_engine(true, config);
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
+
+        // Maintien G-Shift → couche active.
+        handle.send(Command::TestSpyMask(0x0010));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.gshift_active));
+
+        // Appui G8 pendant G-Shift → bascule de profil.
+        handle.send(Command::TestSpyMask(0x0210));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_profile == "Couche2"
+        }));
+
+        // Relâchement G-Shift → couche inactive.
+        handle.send(Command::TestSpyMask(0));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| !s.gshift_active));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn multi_action_dispatches_tap_hold_and_double_tap() {
+        let mut config = Config::default();
+        config.routing_enabled = true;
+        let mut alt = Profile::default_profile();
+        alt.name = "Alt".into();
+        config.add_profile(alt);
+        config.devices.insert(
+            logi_hid::mock::simulated_descriptor().key(),
+            model::DeviceSettings {
+                dpi_stages: vec![800, 1600, 3200],
+                dpi_flash_enabled: true,
+                ..model::DeviceSettings::default()
+            },
+        );
+        // G9 (slot 9, bit 0x0100): tap=DpiCycle, hold=ProfileNext, double=Disabled
+        config.profile_mut(DEFAULT_PROFILE).unwrap().buttons.insert(
+            0x00C4,
+            Binding::MultiAction {
+                tap: Box::new(Binding::DpiCycle),
+                hold: Some(Box::new(Binding::ProfileNext)),
+                double_tap: None,
+                hold_ms: 150,
+            },
+        );
+
+        let handle = ready_engine(true, config);
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
+
+        // Appui court → DpiCycle (800) + flash LED DPI.
+        handle.send(Command::TestSpyMask(0x0100));
+        std::thread::sleep(Duration::from_millis(30));
+        handle.send(Command::TestSpyMask(0));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            dpi_of(s, 0) == Some(800)
+                && s.active_signal.as_ref().map(|a| a.id.as_str()) == Some("dpi_flash")
+        }));
+
+        // Appui long (>150 ms) → ProfileNext.
+        handle.send(Command::TestSpyMask(0x0100));
+        std::thread::sleep(Duration::from_millis(240));
+        handle.send(Command::TestSpyMask(0));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_profile == "Alt"
+        }));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn window_title_profile_matching_and_pomodoro() {
+        let mut config = Config::default();
+        config.auto_switch = true;
+        let mut p = Profile::default_profile();
+        p.name = "YouTube".into();
+        p.window_title = Some("youtube".into());
+        config.add_profile(p);
+
+        let handle = ready_engine(true, config);
+        handle.send(Command::ForegroundWindow {
+            exe: "chrome.exe".into(),
+            title: "Rust conf - YouTube".into(),
+        });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_profile == "YouTube"
+                && s.foreground_title.as_deref() == Some("Rust conf - YouTube")
+        }));
+
+        handle.send(Command::StartPomodoro {
+            work_mins: 25,
+            break_mins: 5,
+        });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.pomodoro.is_some()));
+        handle.send(Command::StopPomodoro);
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.pomodoro.is_none()));
+
+        // Vérifie l'estimation d'autonomie sur pente de décharge.
+        let mut hist = VecDeque::new();
+        hist.push_back(BatterySample { ts_secs: 0, pct: 80, charging: false });
+        hist.push_back(BatterySample { ts_secs: 3600, pct: 75, charging: false });
+        let est = estimate_battery_hours(&hist).unwrap();
+        assert!((est - 15.0).abs() < 0.1, "est={est}");
 
         handle.shutdown();
     }

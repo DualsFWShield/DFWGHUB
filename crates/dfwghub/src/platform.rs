@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -16,7 +17,57 @@ pub fn start(
 
 /// Exécute une macro (envoi de touches synthétiques) sur le poste.
 pub fn run_macro(steps: &[MacroStep]) -> Result<(), String> {
-    imp::run_steps(steps)
+    let stop = AtomicBool::new(false);
+    imp::run_steps(steps, &stop)
+}
+
+/// Exécute une macro en permettant son interruption immédiate via `stop`.
+pub fn run_macro_cancellable(steps: &[MacroStep], stop: &AtomicBool) -> Result<(), String> {
+    imp::run_steps(steps, stop)
+}
+
+/// Attend l'appui d'une seule touche (hook clavier temporaire, délai max 8 s).
+pub fn capture_single_key_async() -> std::sync::mpsc::Receiver<Result<String, String>> {
+    imp::capture_single_key_async()
+}
+
+/// Poignée d'un enregistrement de macro en direct (hooks temporaires).
+pub struct MacroRecorderHandle(imp::MacroRecorderInner);
+
+impl MacroRecorderHandle {
+    /// Arrête l'enregistrement, désinstalle les hooks et renvoie les étapes capturées.
+    pub fn stop(self) -> Vec<MacroStep> {
+        self.0.stop()
+    }
+}
+
+/// Démarre un enregistrement de macro en direct (clavier + clics hors DFWGHub).
+pub fn start_macro_recording(include_delays: bool) -> Result<MacroRecorderHandle, String> {
+    imp::start_macro_recording(include_delays).map(MacroRecorderHandle)
+}
+
+/// Ouvre la boîte de dialogue native « Ouvrir » sur un thread STA dédié.
+pub fn pick_file_async(
+    title: &str,
+    filter_label: &str,
+    pattern: &str,
+) -> std::sync::mpsc::Receiver<Option<String>> {
+    imp::pick_file_async(title.to_string(), filter_label.to_string(), pattern.to_string())
+}
+
+/// Ouvre la boîte de dialogue native « Enregistrer sous » sur un thread STA dédié.
+pub fn save_file_async(
+    title: &str,
+    default_name: &str,
+    filter_label: &str,
+    pattern: &str,
+) -> std::sync::mpsc::Receiver<Option<String>> {
+    imp::save_file_async(
+        title.to_string(),
+        default_name.to_string(),
+        filter_label.to_string(),
+        pattern.to_string(),
+    )
 }
 
 /// CIDs historiques que le hook souris sait intercepter sans le remap universel
@@ -455,14 +506,32 @@ mod imp {
             .map_err(|err| format!("exécution de la commande impossible : {err}"))
     }
 
-    /// Exécute les étapes d'une macro de façon séquentielle.
-    pub(super) fn run_steps(steps: &[MacroStep]) -> Result<(), String> {
+    /// Exécute les étapes d'une macro de façon séquentielle (interrompable via `stop`).
+    pub(super) fn run_steps(
+        steps: &[MacroStep],
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        let sleep_cancellable = |total_ms: u64| -> bool {
+            let mut remaining = total_ms;
+            while remaining > 0 {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return true;
+                }
+                let slice = remaining.min(25);
+                thread::sleep(Duration::from_millis(slice));
+                remaining -= slice;
+            }
+            stop.load(std::sync::atomic::Ordering::Relaxed)
+        };
         for step in steps {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
             match step {
                 MacroStep::Tap { key, hold_ms } => {
                     let vk = key_to_vk(key).ok_or_else(|| format!("touche inconnue : « {key} »"))?;
                     send_vk(vk, false);
-                    thread::sleep(Duration::from_millis((*hold_ms).clamp(1, 5_000) as u64));
+                    let _ = sleep_cancellable((*hold_ms).clamp(1, 5_000) as u64);
                     send_vk(vk, true);
                 }
                 MacroStep::KeyDown { key } => {
@@ -474,7 +543,9 @@ mod imp {
                     send_vk(vk, true);
                 }
                 MacroStep::Delay { ms } => {
-                    thread::sleep(Duration::from_millis((*ms).min(600_000) as u64));
+                    if sleep_cancellable((*ms).min(600_000) as u64) {
+                        return Ok(());
+                    }
                 }
                 MacroStep::Text { text, hold_ms } => {
                     let hold = (*hold_ms).clamp(1, 5_000) as u64;
@@ -691,7 +762,8 @@ mod imp {
                         });
                     if let Some(steps) = steps {
                         thread::spawn(move || {
-                            let _ = run_steps(&steps);
+                            let stop = std::sync::atomic::AtomicBool::new(false);
+                            let _ = run_steps(&steps, &stop);
                         });
                     }
                 }
@@ -731,7 +803,7 @@ mod imp {
         }
     }
 
-    fn foreground_exe() -> Option<String> {
+    fn foreground_window_info() -> Option<(String, String)> {
         unsafe {
             let hwnd: HWND = GetForegroundWindow();
             if hwnd.is_null() {
@@ -754,10 +826,430 @@ mod imp {
                 return None;
             }
             let full = String::from_utf16_lossy(&buffer[..len as usize]);
-            full.rsplit(['\\', '/'])
-                .next()
-                .map(|name| name.to_ascii_lowercase())
+            let exe = full.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+            let mut title_buf = [0u16; 256];
+            let title_len = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+                hwnd,
+                title_buf.as_mut_ptr(),
+                title_buf.len() as i32,
+            );
+            let title = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+            } else {
+                String::new()
+            };
+            Some((exe, title))
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Capture d'une touche en direct (hook clavier temporaire)
+    // ------------------------------------------------------------------
+    struct CaptureState {
+        tx: Mutex<Option<std::sync::mpsc::Sender<Result<String, String>>>>,
+        thread_id: std::sync::atomic::AtomicU32,
+    }
+    static CAPTURE_STATE: Mutex<Option<Arc<CaptureState>>> = Mutex::new(None);
+
+    unsafe extern "system" fn capture_kb_hook(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            KBDLLHOOKSTRUCT, PostThreadMessageW, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+        };
+        if code >= 0 && matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if let Some(name) = crate::model::vk_to_key_name(info.vkCode as u16) {
+                if let Ok(guard) = CAPTURE_STATE.lock() {
+                    if let Some(state) = guard.as_ref() {
+                        if let Some(tx) = state.tx.lock().ok().and_then(|mut s| s.take()) {
+                            let _ = tx.send(Ok(name));
+                            let tid = state.thread_id.load(std::sync::atomic::Ordering::SeqCst);
+                            if tid != 0 {
+                                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+
+    pub(super) fn capture_single_key_async(
+    ) -> std::sync::mpsc::Receiver<Result<String, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::new(CaptureState {
+            tx: Mutex::new(Some(tx)),
+            thread_id: std::sync::atomic::AtomicU32::new(0),
+        });
+        if let Ok(mut guard) = CAPTURE_STATE.lock() {
+            *guard = Some(Arc::clone(&state));
+        }
+        let state_bg = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name("dfwghub-key-capture".to_string())
+            .spawn(move || unsafe {
+                use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    KillTimer, PostThreadMessageW, SetTimer, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+                    WM_QUIT, WM_TIMER,
+                };
+                let tid = GetCurrentThreadId();
+                state_bg
+                    .thread_id
+                    .store(tid, std::sync::atomic::Ordering::SeqCst);
+                let hmod = GetModuleHandleW(null());
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(capture_kb_hook), hmod, 0);
+                if hook.is_null() {
+                    if let Some(sender) = state_bg.tx.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = sender.send(Err("hook clavier impossible".to_string()));
+                    }
+                    return;
+                }
+                let timer = SetTimer(null_mut(), 0, 8_000, None);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_TIMER {
+                        if let Some(sender) = state_bg.tx.lock().ok().and_then(|mut s| s.take()) {
+                            let _ = sender.send(Err("capture expirée (8 s)".to_string()));
+                        }
+                        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                    }
+                }
+                if timer != 0 {
+                    KillTimer(null_mut(), timer);
+                }
+                UnhookWindowsHookEx(hook);
+                if let Ok(mut guard) = CAPTURE_STATE.lock() {
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &state_bg)) {
+                        *guard = None;
+                    }
+                }
+            });
+        rx
+    }
+
+    // ------------------------------------------------------------------
+    // Enregistrement de macro en direct (hooks temporaires)
+    // ------------------------------------------------------------------
+    struct RecordState {
+        steps: Mutex<Vec<MacroStep>>,
+        last_event: Mutex<Option<std::time::Instant>>,
+        include_delays: bool,
+        own_pid: u32,
+    }
+    static RECORD_STATE: Mutex<Option<Arc<RecordState>>> = Mutex::new(None);
+
+    fn record_push_delay(state: &RecordState) {
+        if !state.include_delays {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Ok(mut last) = state.last_event.lock() {
+            if let Some(prev) = *last {
+                let ms = now.duration_since(prev).as_millis() as u32;
+                if ms >= 20 {
+                    if let Ok(mut steps) = state.steps.lock() {
+                        steps.push(MacroStep::Delay { ms: ms.min(5_000) });
+                    }
+                }
+            }
+            *last = Some(now);
+        }
+    }
+
+    unsafe extern "system" fn record_kb_hook(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        };
+        if code >= 0 {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            const LLKHF_INJECTED: u32 = 0x10;
+            if info.flags & LLKHF_INJECTED == 0 {
+                let is_down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let is_up = matches!(wparam as u32, WM_KEYUP | WM_SYSKEYUP);
+                if is_down || is_up {
+                    if let Some(name) = crate::model::vk_to_key_name(info.vkCode as u16) {
+                        if let Ok(guard) = RECORD_STATE.lock() {
+                            if let Some(state) = guard.as_ref() {
+                                record_push_delay(state);
+                                if let Ok(mut steps) = state.steps.lock() {
+                                    if is_down {
+                                        steps.push(MacroStep::KeyDown { key: name });
+                                    } else {
+                                        steps.push(MacroStep::KeyUp { key: name });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+
+    unsafe extern "system" fn record_mouse_hook(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WindowFromPoint, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+        };
+        if code >= 0 {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            const LLMHF_INJECTED_FLAGS: u32 = 0x03;
+            if info.flags & LLMHF_INJECTED_FLAGS == 0 {
+                let button = match wparam as u32 {
+                    WM_LBUTTONDOWN => Some(MacroMouseButton::Left),
+                    WM_RBUTTONDOWN => Some(MacroMouseButton::Right),
+                    WM_MBUTTONDOWN => Some(MacroMouseButton::Middle),
+                    WM_XBUTTONDOWN => match (info.mouseData >> 16) & 0xFFFF {
+                        1 => Some(MacroMouseButton::X1),
+                        2 => Some(MacroMouseButton::X2),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(button) = button {
+                    let target = WindowFromPoint(info.pt);
+                    let mut pid = 0u32;
+                    if !target.is_null() {
+                        GetWindowThreadProcessId(target, &mut pid);
+                    }
+                    if let Ok(guard) = RECORD_STATE.lock() {
+                        if let Some(state) = guard.as_ref() {
+                            // Ignore les clics sur DFWGHub lui-même (ex. bouton « Arrêter »).
+                            if pid != state.own_pid {
+                                record_push_delay(state);
+                                if let Ok(mut steps) = state.steps.lock() {
+                                    steps.push(MacroStep::MouseClick {
+                                        button,
+                                        hold_ms: 25,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+
+    pub(super) struct MacroRecorderInner {
+        state: Arc<RecordState>,
+        thread_id: u32,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MacroRecorderInner {
+        pub(super) fn stop(mut self) -> Vec<MacroStep> {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            unsafe {
+                if self.thread_id != 0 {
+                    PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                }
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            if let Ok(mut guard) = RECORD_STATE.lock() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.state))
+                {
+                    *guard = None;
+                }
+            }
+            self.state
+                .steps
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    pub(super) fn start_macro_recording(
+        include_delays: bool,
+    ) -> Result<MacroRecorderInner, String> {
+        let state = Arc::new(RecordState {
+            steps: Mutex::new(Vec::new()),
+            last_event: Mutex::new(None),
+            include_delays,
+            own_pid: std::process::id(),
+        });
+        if let Ok(mut guard) = RECORD_STATE.lock() {
+            *guard = Some(Arc::clone(&state));
+        }
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+        let thread = thread::Builder::new()
+            .name("dfwghub-macro-rec".to_string())
+            .spawn(move || unsafe {
+                use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    UnhookWindowsHookEx, WH_KEYBOARD_LL,
+                };
+                let tid = GetCurrentThreadId();
+                let hmod = GetModuleHandleW(null());
+                let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_kb_hook), hmod, 0);
+                let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(record_mouse_hook), hmod, 0);
+                if kb.is_null() || ms.is_null() {
+                    if !kb.is_null() {
+                        UnhookWindowsHookEx(kb);
+                    }
+                    if !ms.is_null() {
+                        UnhookWindowsHookEx(ms);
+                    }
+                    let _ = ready_tx.send(Err("installation des hooks d'enregistrement impossible".into()));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(tid));
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+                UnhookWindowsHookEx(kb);
+                UnhookWindowsHookEx(ms);
+            })
+            .map_err(|err| format!("thread d'enregistrement : {err}"))?;
+        let tid = ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "délai d'initialisation de l'enregistreur dépassé".to_string())??;
+        Ok(MacroRecorderInner {
+            state,
+            thread_id: tid,
+            thread: Some(thread),
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Boîtes de dialogue fichiers natives (comdlg32, zéro dépendance Cargo)
+    // ------------------------------------------------------------------
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OPENFILENAMEW {
+        lStructSize: u32,
+        hwndOwner: HWND,
+        hInstance: *mut core::ffi::c_void,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut u16,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: *const core::ffi::c_void,
+        lpTemplateName: *const u16,
+        pvReserved: *mut core::ffi::c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+    }
+
+    fn build_filter_w(label: &str, pattern: &str) -> Vec<u16> {
+        let mut w = Vec::new();
+        w.extend(label.encode_utf16());
+        w.push(0);
+        w.extend(pattern.encode_utf16());
+        w.push(0);
+        w.extend("Tous les fichiers (*.*)".encode_utf16());
+        w.push(0);
+        w.extend("*.*".encode_utf16());
+        w.push(0);
+        w.push(0);
+        w
+    }
+
+    pub(super) fn pick_file_async(
+        title: String,
+        filter_label: String,
+        pattern: String,
+    ) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("dfwghub-file-open".to_string())
+            .spawn(move || unsafe {
+                const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+                const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+                const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+                let mut file_buf = vec![0u16; 1024];
+                let filter = build_filter_w(&filter_label, &pattern);
+                let title_w = wide_str(&title);
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file_buf.as_mut_ptr();
+                ofn.nMaxFile = file_buf.len() as u32;
+                ofn.lpstrTitle = title_w.as_ptr();
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                let ok = GetOpenFileNameW(&mut ofn);
+                let result = if ok != 0 {
+                    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                    (len > 0).then(|| String::from_utf16_lossy(&file_buf[..len]))
+                } else {
+                    None
+                };
+                let _ = tx.send(result);
+            });
+        rx
+    }
+
+    pub(super) fn save_file_async(
+        title: String,
+        default_name: String,
+        filter_label: String,
+        pattern: String,
+    ) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("dfwghub-file-save".to_string())
+            .spawn(move || unsafe {
+                const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+                const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+                let mut file_buf = vec![0u16; 1024];
+                for (slot, unit) in file_buf.iter_mut().take(1023).zip(default_name.encode_utf16()) {
+                    *slot = unit;
+                }
+                let filter = build_filter_w(&filter_label, &pattern);
+                let title_w = wide_str(&title);
+                let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+                ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+                ofn.lpstrFilter = filter.as_ptr();
+                ofn.lpstrFile = file_buf.as_mut_ptr();
+                ofn.nMaxFile = file_buf.len() as u32;
+                ofn.lpstrTitle = title_w.as_ptr();
+                ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+                let ok = GetSaveFileNameW(&mut ofn);
+                let result = if ok != 0 {
+                    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                    (len > 0).then(|| String::from_utf16_lossy(&file_buf[..len]))
+                } else {
+                    None
+                };
+                let _ = tx.send(result);
+            });
+        rx
     }
 
     /// Niveau d'intégrité (dernier sous-autorité du SID obligatoire) du jeton
@@ -1309,16 +1801,25 @@ mod imp {
         let fg_thread = thread::Builder::new()
             .name("ghub-foreground".to_string())
             .spawn(move || {
-                let mut last: Option<String> = None;
+                let mut last: Option<(String, String)> = None;
                 let mut last_blocked: Option<bool> = None;
                 loop {
-                    if let Some(exe) = foreground_exe() {
+                    if let Some((exe, title)) = foreground_window_info() {
                         // Quand notre propre fenêtre a le focus, on conserve le profil courant.
-                        if Some(&exe) != own_name.as_ref() && last.as_deref() != Some(exe.as_str()) {
-                            if tx.send(Command::ForegroundExe(exe.clone())).is_err() {
+                        let changed = last
+                            .as_ref()
+                            .is_none_or(|(le, lt)| le != &exe || lt != &title);
+                        if Some(&exe) != own_name.as_ref() && changed {
+                            if tx
+                                .send(Command::ForegroundWindow {
+                                    exe: exe.clone(),
+                                    title: title.clone(),
+                                })
+                                .is_err()
+                            {
                                 return;
                             }
-                            last = Some(exe);
+                            last = Some((exe, title));
                         }
                     }
                     // Application plus élevée que DFWGHub au premier plan : ses
@@ -1363,8 +1864,52 @@ mod imp {
         PlatformHandle
     }
 
-    pub(super) fn run_steps(_steps: &[MacroStep]) -> Result<(), String> {
+    pub(super) fn run_steps(
+        _steps: &[MacroStep],
+        _stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
         Err("exécution de macros disponible uniquement sous Windows".to_string())
+    }
+
+    pub(super) fn capture_single_key_async(
+    ) -> std::sync::mpsc::Receiver<Result<String, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(Err("capture clavier disponible uniquement sous Windows".to_string()));
+        rx
+    }
+
+    pub(super) struct MacroRecorderInner;
+    impl MacroRecorderInner {
+        pub(super) fn stop(self) -> Vec<MacroStep> {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn start_macro_recording(
+        _include_delays: bool,
+    ) -> Result<MacroRecorderInner, String> {
+        Err("enregistrement de macro disponible uniquement sous Windows".to_string())
+    }
+
+    pub(super) fn pick_file_async(
+        _title: String,
+        _filter_label: String,
+        _pattern: String,
+    ) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(None);
+        rx
+    }
+
+    pub(super) fn save_file_async(
+        _title: String,
+        _default_name: String,
+        _filter_label: String,
+        _pattern: String,
+    ) -> std::sync::mpsc::Receiver<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(None);
+        rx
     }
 
     pub(super) fn send_mouse_button(_button: super::MouseButton, _down: bool) -> bool {

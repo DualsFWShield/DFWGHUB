@@ -43,15 +43,17 @@ impl GHubApp {
                         success_color
                     };
                     let sub = if battery.charging {
-                        "En charge"
+                        "En charge".to_string()
+                    } else if let Some(hours) = shared.battery_estimate_hours {
+                        format!("~{hours:.1} h rest.")
                     } else {
-                        battery.status_label.as_str()
+                        battery.status_label.clone()
                     };
                     stat_tile(
                         pal,
                         "BATTERIE",
                         format!("{percent} %"),
-                        Some(SharedString::from(sub.to_string())),
+                        Some(SharedString::from(sub)),
                         false,
                     )
                     .child(progress_bar(pal, percent as f32 / 100.0, bar_color))
@@ -176,6 +178,53 @@ impl GHubApp {
                 identity = identity.child(kv_row(pal, "Tension", SharedString::from(format!("{mv} mV"))));
             }
             identity = identity.child(kv_row(pal, "Source", SharedString::from(battery.source.clone())));
+            if shared.battery_history.len() >= 2 {
+                let mut spark = h_flex()
+                    .w_full()
+                    .h(px(28.))
+                    .items_end()
+                    .gap(px(2.))
+                    .px(px(4.))
+                    .py(px(3.))
+                    .rounded(pal.control_radius)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(theme::surface_inset());
+                let slice: Vec<_> = shared
+                    .battery_history
+                    .iter()
+                    .rev()
+                    .take(28)
+                    .rev()
+                    .copied()
+                    .collect();
+                for sample in slice {
+                    let h_px = ((sample.pct as f32 / 100.0) * 20.0).max(2.0);
+                    let bar_color = if sample.charging {
+                        success_color
+                    } else if sample.pct <= 15 {
+                        danger_color
+                    } else if sample.pct <= 35 {
+                        warning_color
+                    } else {
+                        theme::accent()
+                    };
+                    spark = spark.child(
+                        div()
+                            .flex_1()
+                            .h(px(h_px))
+                            .rounded(px(2.))
+                            .bg(bar_color),
+                    );
+                }
+                let est_label = shared
+                    .battery_estimate_hours
+                    .map(|h| format!("Historique ({} relevés · ~{h:.1} h)", shared.battery_history.len()))
+                    .unwrap_or_else(|| format!("Historique ({} relevés)", shared.battery_history.len()));
+                identity = identity
+                    .child(muted(est_label, pal))
+                    .child(spark);
+            }
         }
         if !snap.firmware.is_empty() {
             identity = identity.child(widgets::divider(pal)).child(

@@ -16,8 +16,9 @@ mod updates;
 mod widgets;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,9 +32,9 @@ use logi_hid::DeviceSnapshot;
 
 use crate::engine::{Command, EngineHandle, EnginePhase, LogLevel, SharedState};
 use crate::model::{
-    self, Binding, Config, MacroDef, MacroMouseButton, MacroStep, Profile, RgbAnimationKind,
-    RgbMode, RgbPresetEffect, RgbSetting, RgbSignal, SignalEffect, SmartShiftSetting,
-    DEFAULT_PROFILE,
+    self, Binding, Config, MacroDef, MacroMouseButton, MacroPlayMode, MacroStep, Profile,
+    ProfileBundle, RgbAnimationKind, RgbMode, RgbPresetEffect, RgbSetting, RgbSignal,
+    SignalEffect, SmartShiftSetting, DEFAULT_PROFILE,
 };
 use crate::platform::{self, PlatformHandle};
 use crate::rgb_api::RgbApiHandle;
@@ -380,6 +381,14 @@ impl Runtime {
                     }
                 }
                 crate::tray::TrayEvent::ToggleRemap => self.toggle_remap(cx),
+                crate::tray::TrayEvent::HotkeyClearSignal => {
+                    self.0.engine.send(Command::ClearRgbSignal(None));
+                }
+                crate::tray::TrayEvent::HotkeyNextProfile => {
+                    self.0
+                        .engine
+                        .send(Command::HostAction(crate::engine::HostAction::ProfileNext));
+                }
                 crate::tray::TrayEvent::Quit => {
                     crate::tray::begin_quit();
                     let _ = cx.update(|cx| cx.quit());
@@ -444,6 +453,7 @@ pub fn run(demo: bool, start_minimized: bool) -> Result<(), String> {
     // Copie conservée hors de la closure pour rendre la souris à la sortie.
     let engine_for_shutdown = engine.clone();
     let runtime = Runtime::new(engine, platform_handle, demo, tray_error);
+    sync_global_hotkeys(&config);
     runtime.sync_rgb_api(&config);
     let runtime_for_shutdown = runtime.clone();
 
@@ -505,6 +515,13 @@ pub fn run(demo: bool, start_minimized: bool) -> Result<(), String> {
     }
 }
 
+pub(super) enum FilePickTarget {
+    BindingApp(u16),
+    MacroAppStep(usize),
+    ExportBundle,
+    ImportBundle,
+}
+
 pub struct GHubApp {
     engine: EngineHandle,
     runtime: Runtime,
@@ -533,10 +550,15 @@ pub struct GHubApp {
     buttons_selected: u16,
     buttons_diagram_side: bool,
     buttons_key_cat: usize,
+    buttons_gshift_layer: bool,
     profile_name: String,
     macro_idx: usize,
     new_macro_name: String,
     step_sync_sig: String,
+    key_capture_rx: Option<(u16, mpsc::Receiver<Result<String, String>>)>,
+    file_pick_rx: Option<(FilePickTarget, mpsc::Receiver<Option<String>>)>,
+    macro_recorder: Option<platform::MacroRecorderHandle>,
+    macro_record_delays: bool,
     // Onglet Éclairage.
     rgb_setting: Option<(String, RgbSetting)>,
     rgb_hex_edit: String,
@@ -550,12 +572,23 @@ pub struct GHubApp {
     rgb_conflicts_checked: Instant,
     rgb_tab_api: bool,
     rgb_api_port_edit: String,
+    hotkey_clear_edit: String,
+    hotkey_profile_edit: String,
     // Onglet Profils & applications.
     new_profile_name: String,
     profile_rename: String,
     profile_rename_key: String,
     profile_edit_key: String,
     profile_app_edit: String,
+    profile_title_edit: String,
+    // Testeur Hz & clics (Capteurs, actif uniquement à la demande).
+    tester_active: bool,
+    tester_moves: VecDeque<Instant>,
+    tester_peak_hz: u32,
+    tester_last_hz: u32,
+    tester_clicks: u32,
+    tester_last_click: Option<Instant>,
+    tester_min_click_ms: Option<u32>,
     // Onglet Mises à jour.
     update_status: UpdateStatus,
     update_repo_edit: String,
@@ -599,6 +632,8 @@ impl GHubApp {
         .detach();
         let update_repo_edit = config.update_repo.clone().unwrap_or_default();
         let rgb_api_port_edit = config.rgb_api_port.to_string();
+        let hotkey_clear_edit = config.hotkey_clear_signal.clone();
+        let hotkey_profile_edit = config.hotkey_next_profile.clone();
         let engine = runtime.0.engine.clone();
         let demo = runtime.0.demo;
         let tray_error = runtime.0.tray_error.clone();
@@ -660,10 +695,15 @@ impl GHubApp {
             buttons_selected: 0x0052,
             buttons_diagram_side: false,
             buttons_key_cat: 0,
+            buttons_gshift_layer: false,
             profile_name,
             macro_idx: 0,
             new_macro_name: String::new(),
             step_sync_sig: String::new(),
+            key_capture_rx: None,
+            file_pick_rx: None,
+            macro_recorder: None,
+            macro_record_delays: true,
             rgb_setting: None,
             rgb_hex_edit: String::new(),
             rgb_hex2_edit: String::new(),
@@ -684,11 +724,21 @@ impl GHubApp {
             rgb_conflicts_checked: Instant::now(),
             rgb_tab_api: false,
             rgb_api_port_edit,
+            hotkey_clear_edit,
+            hotkey_profile_edit,
             new_profile_name: String::new(),
             profile_rename: String::new(),
             profile_rename_key: String::new(),
             profile_edit_key: String::new(),
             profile_app_edit: String::new(),
+            profile_title_edit: String::new(),
+            tester_active: false,
+            tester_moves: VecDeque::new(),
+            tester_peak_hz: 0,
+            tester_last_hz: 0,
+            tester_clicks: 0,
+            tester_last_click: None,
+            tester_min_click_ms: None,
             update_status: update::status(),
             update_repo_edit,
             log_filter: None,
@@ -730,10 +780,15 @@ impl GHubApp {
             buttons_selected: 0x0052,
             buttons_diagram_side: false,
             buttons_key_cat: 0,
+            buttons_gshift_layer: false,
             profile_name: DEFAULT_PROFILE.to_string(),
             macro_idx: 0,
             new_macro_name: String::new(),
             step_sync_sig: String::new(),
+            key_capture_rx: None,
+            file_pick_rx: None,
+            macro_recorder: None,
+            macro_record_delays: true,
             rgb_setting: None,
             rgb_hex_edit: String::new(),
             rgb_hex2_edit: String::new(),
@@ -746,11 +801,21 @@ impl GHubApp {
             rgb_conflicts_checked: Instant::now(),
             rgb_tab_api: false,
             rgb_api_port_edit: model::DEFAULT_RGB_API_PORT.to_string(),
+            hotkey_clear_edit: "Ctrl+Alt+Backspace".to_string(),
+            hotkey_profile_edit: String::new(),
             new_profile_name: String::new(),
             profile_rename: String::new(),
             profile_rename_key: String::new(),
             profile_edit_key: String::new(),
             profile_app_edit: String::new(),
+            profile_title_edit: String::new(),
+            tester_active: false,
+            tester_moves: VecDeque::new(),
+            tester_peak_hz: 0,
+            tester_last_hz: 0,
+            tester_clicks: 0,
+            tester_last_click: None,
+            tester_min_click_ms: None,
             update_status: update::status(),
             update_repo_edit: String::new(),
             log_filter: None,
@@ -774,6 +839,7 @@ impl GHubApp {
         self.engine
             .send(Command::UpdateConfig(Box::new(self.config.clone())));
         self.runtime.sync_rgb_api(&self.config);
+        sync_global_hotkeys(&self.config);
     }
 
     fn toast(&mut self, level: LogLevel, message: impl Into<String>) {
@@ -1039,6 +1105,46 @@ impl GHubApp {
                 }
             }
             "rgb_api_port" => self.rgb_api_port_edit = value,
+            "hotkey_clear" => self.hotkey_clear_edit = value,
+            "hotkey_profile" => self.hotkey_profile_edit = value,
+            "profile_title" => {
+                if self.profile_title_edit != value {
+                    self.profile_title_edit = value.clone();
+                    let trimmed = value.trim().to_string();
+                    let title = if trimmed.is_empty() { None } else { Some(trimmed) };
+                    let name = self.profile_name.clone();
+                    let mut changed = false;
+                    if let Some(profile) = self.config.profile_mut(&name) {
+                        if profile.window_title != title {
+                            profile.window_title = title;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("multi_hold_ms:") => {
+                let cid_text = &key["multi_hold_ms:".len()..];
+                if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
+                    if let Ok(parsed) = value.trim().parse::<u32>() {
+                        let clamped = parsed.clamp(150, 2000);
+                        let mut changed = false;
+                        if let Some(map) = self.active_buttons_mut() {
+                            if let Some(Binding::MultiAction { hold_ms, .. }) = map.get_mut(&cid) {
+                                if *hold_ms != clamped {
+                                    *hold_ms = clamped;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            self.commit();
+                        }
+                    }
+                }
+            }
             _ if key.starts_with("step_key:") => {
                 if let Some((macro_id, index)) = parse_step_key(key, "step_key:") {
                     let mut changed = false;
@@ -1206,10 +1312,9 @@ impl GHubApp {
             _ if key.starts_with("binding_app_path:") => {
                 let cid_text = &key["binding_app_path:".len()..];
                 if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
-                    let name = self.profile_name.clone();
                     let mut changed = false;
-                    if let Some(profile) = self.config.profile_mut(&name) {
-                        if let Some(Binding::LaunchApp { path, .. }) = profile.buttons.get_mut(&cid) {
+                    if let Some(map) = self.active_buttons_mut() {
+                        if let Some(Binding::LaunchApp { path, .. }) = map.get_mut(&cid) {
                             if *path != value {
                                 *path = value;
                                 changed = true;
@@ -1224,10 +1329,9 @@ impl GHubApp {
             _ if key.starts_with("binding_app_args:") => {
                 let cid_text = &key["binding_app_args:".len()..];
                 if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
-                    let name = self.profile_name.clone();
                     let mut changed = false;
-                    if let Some(profile) = self.config.profile_mut(&name) {
-                        if let Some(Binding::LaunchApp { args, .. }) = profile.buttons.get_mut(&cid) {
+                    if let Some(map) = self.active_buttons_mut() {
+                        if let Some(Binding::LaunchApp { args, .. }) = map.get_mut(&cid) {
                             if *args != value {
                                 *args = value;
                                 changed = true;
@@ -1242,10 +1346,9 @@ impl GHubApp {
             _ if key.starts_with("binding_key:") => {
                 let cid_text = &key["binding_key:".len()..];
                 if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
-                    let name = self.profile_name.clone();
                     let mut changed = false;
-                    if let Some(profile) = self.config.profile_mut(&name) {
-                        if let Some(Binding::Key { key: slot, .. }) = profile.buttons.get_mut(&cid) {
+                    if let Some(map) = self.active_buttons_mut() {
+                        if let Some(Binding::Key { key: slot, .. }) = map.get_mut(&cid) {
                             if *slot != value {
                                 *slot = value;
                                 changed = true;
@@ -1272,6 +1375,7 @@ impl GHubApp {
             "profile_new" => self.create_profile(window, cx),
             "update_repo" => self.save_update_repo(window, cx),
             "rgb_api_port" => self.apply_rgb_api_port(window, cx),
+            "hotkey_clear" | "hotkey_profile" => self.apply_hotkeys(cx),
             "rgb_hex" | "rgb_hex2" => {
                 if let Some((_, setting)) = self.rgb_setting.clone() {
                     self.rgb_hex_edit = model::format_rgb(setting.color);
@@ -1731,6 +1835,406 @@ impl GHubApp {
                 cx.quit();
             }
         }
+        // Poll capture de touche en direct (uniquement si demandée).
+        if let Some((cid, rx)) = self.key_capture_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(key_name)) => {
+                    let mut changed = false;
+                    if let Some(map) = self.active_buttons_mut() {
+                        if let Some(Binding::Key { key: slot, .. }) = map.get_mut(&cid) {
+                            *slot = key_name.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                    self.toast(LogLevel::Ok, format!("Touche capturée : {key_name}."));
+                }
+                Ok(Err(err)) => {
+                    self.toast(LogLevel::Warn, format!("Capture clavier : {err}"));
+                }
+                Err(TryRecvError::Empty) => {
+                    self.key_capture_rx = Some((cid, rx));
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        // Poll boîtes de dialogue fichiers natives (Ouvrir / Enregistrer).
+        if let Some((target, rx)) = self.file_pick_rx.take() {
+            match rx.try_recv() {
+                Ok(Some(path)) => match target {
+                    FilePickTarget::BindingApp(cid) => {
+                        if let Some(map) = self.active_buttons_mut() {
+                            if let Some(Binding::LaunchApp { path: slot, .. }) = map.get_mut(&cid) {
+                                *slot = path.clone();
+                            }
+                        }
+                        self.commit();
+                    }
+                    FilePickTarget::MacroAppStep(idx) => {
+                        if let Some(m) = self.config.macros.get_mut(self.macro_idx) {
+                            if let Some(MacroStep::LaunchApp { path: slot, .. }) = m.steps.get_mut(idx) {
+                                *slot = path.clone();
+                            }
+                        }
+                        self.step_sync_sig.clear();
+                        self.commit();
+                    }
+                    FilePickTarget::ExportBundle => {
+                        let bundle = self.config.export_bundle();
+                        match serde_json::to_string_pretty(&bundle)
+                            .map_err(|e| e.to_string())
+                            .and_then(|json| std::fs::write(&path, json).map_err(|e| e.to_string()))
+                        {
+                            Ok(()) => self.toast(LogLevel::Ok, format!("Exporté vers {path}.")),
+                            Err(err) => self.notice = Some(format!("Export échoué : {err}")),
+                        }
+                    }
+                    FilePickTarget::ImportBundle => {
+                        let res = std::fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                serde_json::from_str::<ProfileBundle>(text.trim_start_matches('\u{FEFF}'))
+                                    .map_err(|e| e.to_string())
+                            });
+                        match res {
+                            Ok(bundle) => {
+                                let (p_count, m_count) = self.config.import_bundle(bundle);
+                                self.step_sync_sig.clear();
+                                self.commit();
+                                self.toast(
+                                    LogLevel::Ok,
+                                    format!("Importé : {p_count} profil(s), {m_count} macro(s)."),
+                                );
+                            }
+                            Err(err) => self.notice = Some(format!("Import échoué : {err}")),
+                        }
+                    }
+                },
+                Ok(None) => {}
+                Err(TryRecvError::Empty) => {
+                    self.file_pick_rx = Some((target, rx));
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+    }
+
+    pub(super) fn active_buttons_map<'a>(&'a self, profile: &'a Profile) -> &'a std::collections::BTreeMap<u16, Binding> {
+        if self.buttons_gshift_layer {
+            &profile.gshift_buttons
+        } else {
+            &profile.buttons
+        }
+    }
+
+    fn active_buttons_mut(&mut self) -> Option<&mut std::collections::BTreeMap<u16, Binding>> {
+        let name = self.profile_name.clone();
+        let gshift = self.buttons_gshift_layer;
+        let profile = self.config.profile_mut(&name)?;
+        Some(if gshift {
+            &mut profile.gshift_buttons
+        } else {
+            &mut profile.buttons
+        })
+    }
+
+    fn start_key_capture(&mut self, cid: u16, cx: &mut Context<Self>) {
+        if self.key_capture_rx.is_some() {
+            return;
+        }
+        let rx = platform::capture_single_key_async();
+        self.key_capture_rx = Some((cid, rx));
+        self.toast(LogLevel::Info, "Appuyez sur une touche (expiration dans 8 s)…");
+        cx.notify();
+    }
+
+    fn browse_binding_app(&mut self, cid: u16, cx: &mut Context<Self>) {
+        let rx = platform::pick_file_async(
+            "Choisir une application",
+            "Exécutables (*.exe)",
+            "*.exe",
+        );
+        self.file_pick_rx = Some((FilePickTarget::BindingApp(cid), rx));
+        cx.notify();
+    }
+
+    fn browse_macro_app(&mut self, step_idx: usize, cx: &mut Context<Self>) {
+        let rx = platform::pick_file_async(
+            "Choisir une application",
+            "Exécutables (*.exe)",
+            "*.exe",
+        );
+        self.file_pick_rx = Some((FilePickTarget::MacroAppStep(step_idx), rx));
+        cx.notify();
+    }
+
+    fn export_bundle_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = platform::save_file_async(
+            "Exporter profils et macros",
+            "dfwghub-profiles.json",
+            "Fichiers JSON (*.json)",
+            "*.json",
+        );
+        self.file_pick_rx = Some((FilePickTarget::ExportBundle, rx));
+        cx.notify();
+    }
+
+    fn import_bundle_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = platform::pick_file_async(
+            "Importer profils et macros",
+            "Fichiers JSON (*.json)",
+            "*.json",
+        );
+        self.file_pick_rx = Some((FilePickTarget::ImportBundle, rx));
+        cx.notify();
+    }
+
+    fn toggle_macro_record(&mut self, cx: &mut Context<Self>) {
+        if let Some(rec) = self.macro_recorder.take() {
+            let captured = rec.stop();
+            let count = captured.len();
+            if count > 0 {
+                if let Some(m) = self.config.macros.get_mut(self.macro_idx) {
+                    m.steps.extend(captured);
+                    self.step_sync_sig.clear();
+                    self.commit();
+                }
+                self.toast(LogLevel::Ok, format!("{count} étape(s) enregistrée(s)."));
+            } else {
+                self.toast(LogLevel::Info, "Aucune action capturée.");
+            }
+        } else {
+            match platform::start_macro_recording(self.macro_record_delays) {
+                Ok(handle) => {
+                    self.macro_recorder = Some(handle);
+                    self.toast(LogLevel::Info, "Enregistrement actif : cliquez Arrêter pour finir.");
+                }
+                Err(err) => {
+                    self.notice = Some(err);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_macro_play_mode(&mut self, mode: MacroPlayMode, cx: &mut Context<Self>) {
+        if let Some(m) = self.config.macros.get_mut(self.macro_idx) {
+            if m.play_mode != mode {
+                m.play_mode = mode;
+                self.commit();
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_multi_slot_kind(&mut self, cid: u16, slot: usize, kind: usize, cx: &mut Context<Self>) {
+        let macros: Vec<(String, String)> = self
+            .config
+            .macros
+            .iter()
+            .map(|m| (m.id.clone(), m.display_name().to_string()))
+            .collect();
+        let new_binding = binding_from_kind(kind, &Binding::Passthrough, &macros);
+        let mut changed = false;
+        if let Some(map) = self.active_buttons_mut() {
+            if let Some(Binding::MultiAction {
+                tap,
+                hold,
+                double_tap,
+                ..
+            }) = map.get_mut(&cid)
+            {
+                match slot {
+                    0 => {
+                        *tap = Box::new(new_binding);
+                        changed = true;
+                    }
+                    1 => {
+                        *hold = if matches!(new_binding, Binding::Passthrough) {
+                            None
+                        } else {
+                            Some(Box::new(new_binding))
+                        };
+                        changed = true;
+                    }
+                    _ => {
+                        *double_tap = if matches!(new_binding, Binding::Passthrough) {
+                            None
+                        } else {
+                            Some(Box::new(new_binding))
+                        };
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn cycle_stage_color(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(snap) = self.current_snapshot_from_engine() {
+            let entry = self.config.devices.entry(snap.key.clone()).or_default();
+            while entry.dpi_stage_colors.len() <= index {
+                let i = entry.dpi_stage_colors.len();
+                entry
+                    .dpi_stage_colors
+                    .push(model::DEFAULT_DPI_STAGE_COLORS[i % model::DEFAULT_DPI_STAGE_COLORS.len()]);
+            }
+            let cur = entry.dpi_stage_colors[index];
+            let pos = model::DEFAULT_DPI_STAGE_COLORS
+                .iter()
+                .position(|&c| c == cur)
+                .unwrap_or(0);
+            entry.dpi_stage_colors[index] =
+                model::DEFAULT_DPI_STAGE_COLORS[(pos + 1) % model::DEFAULT_DPI_STAGE_COLORS.len()];
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn set_dpi_flash_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(snap) = self.current_snapshot_from_engine() {
+            let entry = self.config.devices.entry(snap.key.clone()).or_default();
+            if entry.dpi_flash_enabled != enabled {
+                entry.dpi_flash_enabled = enabled;
+                self.commit();
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_rgb_mic_mute_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.rgb_mic_mute_enabled != enabled {
+            self.config.rgb_mic_mute_enabled = enabled;
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn set_rgb_battery_alerts(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.rgb_battery_alerts != enabled {
+            self.config.rgb_battery_alerts = enabled;
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn set_global_hotkeys_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.global_hotkeys_enabled != enabled {
+            self.config.global_hotkeys_enabled = enabled;
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn apply_hotkeys(&mut self, cx: &mut Context<Self>) {
+        let clear = self.hotkey_clear_edit.trim().to_string();
+        let next = self.hotkey_profile_edit.trim().to_string();
+        if !clear.is_empty() && model::parse_hotkey(&clear).is_none() {
+            self.notice = Some(format!("Raccourci invalide : « {clear} » (ex. Ctrl+Alt+Backspace)."));
+            cx.notify();
+            return;
+        }
+        if !next.is_empty() && model::parse_hotkey(&next).is_none() {
+            self.notice = Some(format!("Raccourci invalide : « {next} » (ex. Ctrl+Alt+P)."));
+            cx.notify();
+            return;
+        }
+        self.config.hotkey_clear_signal = clear;
+        self.config.hotkey_next_profile = next;
+        self.commit();
+        self.toast(LogLevel::Ok, "Raccourcis globaux mis à jour.");
+        cx.notify();
+    }
+
+    fn toggle_profile_rgb(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let current_rgb = self
+            .current_snapshot_from_engine()
+            .and_then(|s| self.config.devices.get(&s.key).and_then(|d| d.rgb));
+        let name = self.profile_name.clone();
+        if let Some(profile) = self.config.profile_mut(&name) {
+            profile.rgb = if enabled {
+                let mut setting = current_rgb.unwrap_or_default();
+                setting.enabled = true;
+                Some(setting)
+            } else {
+                None
+            };
+        }
+        self.commit();
+        cx.notify();
+    }
+
+    fn capture_profile_rgb(&mut self, cx: &mut Context<Self>) {
+        let current_rgb = self
+            .current_snapshot_from_engine()
+            .and_then(|s| self.config.devices.get(&s.key).and_then(|d| d.rgb));
+        let Some(mut setting) = current_rgb else {
+            self.toast(LogLevel::Warn, "Configurez d'abord un éclairage dans l'onglet Éclairage.");
+            cx.notify();
+            return;
+        };
+        setting.enabled = true;
+        let name = self.profile_name.clone();
+        if let Some(profile) = self.config.profile_mut(&name) {
+            profile.rgb = Some(setting);
+        }
+        self.commit();
+        self.toast(LogLevel::Ok, "Éclairage actuel associé au profil.");
+        cx.notify();
+    }
+
+    fn tester_record_move(&mut self, cx: &mut Context<Self>) {
+        if !self.tester_active {
+            return;
+        }
+        let now = Instant::now();
+        self.tester_moves.push_back(now);
+        while self
+            .tester_moves
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
+        {
+            self.tester_moves.pop_front();
+        }
+        let hz = self.tester_moves.len() as u32;
+        self.tester_last_hz = hz;
+        if hz > self.tester_peak_hz {
+            self.tester_peak_hz = hz;
+        }
+        cx.notify();
+    }
+
+    fn tester_record_click(&mut self, cx: &mut Context<Self>) {
+        if !self.tester_active {
+            return;
+        }
+        let now = Instant::now();
+        self.tester_clicks = self.tester_clicks.saturating_add(1);
+        if let Some(prev) = self.tester_last_click {
+            let ms = now.duration_since(prev).as_millis() as u32;
+            self.tester_min_click_ms = Some(
+                self.tester_min_click_ms
+                    .map_or(ms, |old| old.min(ms)),
+            );
+        }
+        self.tester_last_click = Some(now);
+        cx.notify();
+    }
+
+    fn tester_reset(&mut self, cx: &mut Context<Self>) {
+        self.tester_moves.clear();
+        self.tester_last_hz = 0;
+        self.tester_peak_hz = 0;
+        self.tester_clicks = 0;
+        self.tester_last_click = None;
+        self.tester_min_click_ms = None;
+        cx.notify();
     }
 
     fn select_profile_for_edit(&mut self, name: String, cx: &mut Context<Self>) {
@@ -1750,20 +2254,19 @@ impl GHubApp {
             .iter()
             .map(|m| (m.id.clone(), m.display_name().to_string()))
             .collect();
-        let name = self.profile_name.clone();
         let current = self
             .config
-            .profile(&name)
-            .and_then(|profile| profile.buttons.get(&cid))
+            .profile(&self.profile_name)
+            .and_then(|profile| self.active_buttons_map(profile).get(&cid))
             .cloned()
             .unwrap_or(Binding::Passthrough);
         let updated = binding_from_kind(kind, &current, &macros);
         let mut changed = false;
-        if let Some(profile) = self.config.profile_mut(&name) {
+        if let Some(map) = self.active_buttons_mut() {
             if updated == Binding::Passthrough {
-                changed = profile.buttons.remove(&cid).is_some();
-            } else if profile.buttons.get(&cid) != Some(&updated) {
-                profile.buttons.insert(cid, updated);
+                changed = map.remove(&cid).is_some();
+            } else if map.get(&cid) != Some(&updated) {
+                map.insert(cid, updated);
                 changed = true;
             }
         }
@@ -1780,10 +2283,9 @@ impl GHubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = self.profile_name.clone();
         let mut changed = false;
-        if let Some(profile) = self.config.profile_mut(&name) {
-            if let Some(Binding::Key { key: slot, .. }) = profile.buttons.get_mut(&cid) {
+        if let Some(map) = self.active_buttons_mut() {
+            if let Some(Binding::Key { key: slot, .. }) = map.get_mut(&cid) {
                 if *slot != key {
                     *slot = key.to_string();
                     changed = true;
@@ -1806,13 +2308,12 @@ impl GHubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = self.profile_name.clone();
         let mut changed = false;
-        if let Some(profile) = self.config.profile_mut(&name) {
+        if let Some(map) = self.active_buttons_mut() {
             if let Some(Binding::LaunchApp {
                 path: slot_path,
                 args: slot_args,
-            }) = profile.buttons.get_mut(&cid)
+            }) = map.get_mut(&cid)
             {
                 if slot_path != path || slot_args != args {
                     *slot_path = path.to_string();
@@ -1918,10 +2419,9 @@ impl GHubApp {
     }
 
     fn set_binding_macro(&mut self, cid: u16, macro_id: String, cx: &mut Context<Self>) {
-        let name = self.profile_name.clone();
         let mut changed = false;
-        if let Some(profile) = self.config.profile_mut(&name) {
-            if let Some(Binding::Macro { macro_id: slot }) = profile.buttons.get_mut(&cid) {
+        if let Some(map) = self.active_buttons_mut() {
+            if let Some(Binding::Macro { macro_id: slot }) = map.get_mut(&cid) {
                 if *slot != macro_id {
                     *slot = macro_id;
                     changed = true;
@@ -1935,16 +2435,15 @@ impl GHubApp {
     }
 
     fn set_binding_modifier(&mut self, cid: u16, which: usize, value: bool, cx: &mut Context<Self>) {
-        let name = self.profile_name.clone();
         let mut changed = false;
-        if let Some(profile) = self.config.profile_mut(&name) {
+        if let Some(map) = self.active_buttons_mut() {
             if let Some(Binding::Key {
                 ctrl,
                 alt,
                 shift,
                 win,
                 ..
-            }) = profile.buttons.get_mut(&cid)
+            }) = map.get_mut(&cid)
             {
                 let slot = match which {
                     0 => ctrl,
@@ -3179,15 +3678,36 @@ pub(super) fn level_tone(level: LogLevel) -> Tone {
     }
 }
 
-pub(super) const BINDING_KINDS: [&str; 8] = [
+fn sync_global_hotkeys(config: &Config) {
+    if !config.global_hotkeys_enabled {
+        crate::tray::set_hotkeys(None, None);
+        return;
+    }
+    let clear = model::parse_hotkey(&config.hotkey_clear_signal);
+    let next = model::parse_hotkey(&config.hotkey_next_profile);
+    crate::tray::set_hotkeys(clear, next);
+}
+
+pub(super) const BINDING_KINDS: [&str; 10] = [
     "Défaut (natif)",
     "Désactivé",
     "Touche / raccourci",
     "Macro",
     "Lancer une app",
+    "G-Shift",
+    "Multi-action",
     "Palier DPI suivant",
     "Basculer SmartShift",
     "Profil suivant",
+];
+
+pub(super) const LEAF_BINDING_KINDS: [(usize, &str); 6] = [
+    (0, "Aucune / natif"),
+    (2, "Touche"),
+    (3, "Macro"),
+    (4, "App"),
+    (7, "DPI+"),
+    (9, "Profil+"),
 ];
 
 pub(super) fn binding_kind(binding: &Binding) -> usize {
@@ -3197,9 +3717,11 @@ pub(super) fn binding_kind(binding: &Binding) -> usize {
         Binding::Key { .. } => 2,
         Binding::Macro { .. } => 3,
         Binding::LaunchApp { .. } => 4,
-        Binding::DpiCycle => 5,
-        Binding::SmartShiftToggle => 6,
-        Binding::ProfileNext => 7,
+        Binding::GShift => 5,
+        Binding::MultiAction { .. } => 6,
+        Binding::DpiCycle => 7,
+        Binding::SmartShiftToggle => 8,
+        Binding::ProfileNext => 9,
     }
 }
 
@@ -3234,8 +3756,27 @@ pub(super) fn binding_from_kind(
                 args: String::new(),
             },
         },
-        5 => Binding::DpiCycle,
-        6 => Binding::SmartShiftToggle,
+        5 => Binding::GShift,
+        6 => match current {
+            Binding::MultiAction { .. } => current.clone(),
+            _ => Binding::MultiAction {
+                tap: Box::new(Binding::Key {
+                    key: "MEDIAPLAY".to_string(),
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    win: false,
+                }),
+                hold: Some(Box::new(Binding::LaunchApp {
+                    path: "wt.exe".to_string(),
+                    args: String::new(),
+                })),
+                double_tap: None,
+                hold_ms: 350,
+            },
+        },
+        7 => Binding::DpiCycle,
+        8 => Binding::SmartShiftToggle,
         _ => Binding::ProfileNext,
     }
 }
