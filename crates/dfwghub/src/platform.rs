@@ -798,6 +798,13 @@ mod imp {
                 }
                 1
             }
+            Binding::MicMuteToggle if down => {
+                let action = Command::HostAction(HostAction::MicMuteToggle);
+                if let Ok(tx) = ctx.tx.lock() {
+                    let _ = tx.send(action);
+                }
+                1
+            }
             // Relâchements des macros/actions et cas non gérés : avalés.
             _ => 1,
         }

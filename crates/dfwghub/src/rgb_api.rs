@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{ActiveSignalInfo, Command, EngineHandle, RgbApiStatus};
 use crate::model::{
-    self, RgbSignal, SIGNAL_PRESET_NAMES, SignalEffect, parse_color_name_or_hex, signal_preset,
+    self, CustomRgbPreset, RESERVED_SIGNAL_ACTIONS, RgbSignal, SIGNAL_PRESET_NAMES, SignalEffect,
+    normalize_preset_name, parse_color_name_or_hex, signal_preset, signal_preset_description,
 };
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -274,6 +275,114 @@ struct ClearPayload {
     id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct CustomPresetPayload {
+    name: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    color: Option<serde_json::Value>,
+    #[serde(default)]
+    secondary_color: Option<serde_json::Value>,
+    #[serde(default)]
+    effect: Option<String>,
+    #[serde(default)]
+    speed_ms: Option<u32>,
+    #[serde(default)]
+    brightness: Option<u8>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    priority: Option<i32>,
+    #[serde(default)]
+    leds: Option<[[u8; 3]; 8]>,
+}
+
+#[derive(Serialize)]
+struct DeviceSummary {
+    name: String,
+    simulated: bool,
+    battery_pct: Option<u8>,
+    has_rgb: bool,
+}
+
+#[derive(Serialize)]
+struct PresetInfo {
+    name: String,
+    label: String,
+    description: String,
+    builtin: bool,
+    effect: SignalEffect,
+    color: String,
+    secondary_color: Option<String>,
+    speed_ms: u32,
+    brightness: u8,
+    duration_ms: Option<u64>,
+    priority: i32,
+    has_leds: bool,
+}
+
+fn collect_presets(custom: &[CustomRgbPreset]) -> Vec<PresetInfo> {
+    let mut presets = Vec::new();
+    for &name in SIGNAL_PRESET_NAMES {
+        if custom.iter().any(|p| p.name == name) {
+            continue;
+        }
+        if let Some(sig) = signal_preset(name) {
+            presets.push(PresetInfo {
+                name: name.to_string(),
+                label: sig.display_label(),
+                description: signal_preset_description(name).to_string(),
+                builtin: true,
+                effect: sig.effect,
+                color: model::format_rgb(sig.color),
+                secondary_color: sig.secondary_color.map(model::format_rgb),
+                speed_ms: sig.speed_ms,
+                brightness: sig.brightness,
+                duration_ms: sig.duration_ms,
+                priority: sig.priority,
+                has_leds: sig.leds.is_some(),
+            });
+        }
+    }
+    for p in custom {
+        presets.push(PresetInfo {
+            name: p.name.clone(),
+            label: p.display_label(),
+            description: p.description.clone(),
+            builtin: false,
+            effect: p.effect,
+            color: model::format_rgb(p.color),
+            secondary_color: p.secondary_color.map(model::format_rgb),
+            speed_ms: p.speed_ms,
+            brightness: p.brightness,
+            duration_ms: p.duration_ms,
+            priority: p.priority,
+            has_leds: p.leds.is_some(),
+        });
+    }
+    presets
+}
+
+fn build_device_summaries(shared: &crate::engine::SharedState) -> Vec<DeviceSummary> {
+    shared
+        .snapshots
+        .iter()
+        .map(|snap| DeviceSummary {
+            name: if snap.name.trim().is_empty() {
+                snap.product_name.clone()
+            } else {
+                snap.name.clone()
+            },
+            simulated: snap.simulated,
+            battery_pct: snap.battery.as_ref().and_then(|b| b.percentage),
+            has_rgb: snap.rgb.is_some(),
+        })
+        .collect()
+}
+
 fn parse_json_color(value: &serde_json::Value) -> Result<[u8; 3], String> {
     match value {
         serde_json::Value::String(s) => parse_color_name_or_hex(s)
@@ -358,13 +467,6 @@ fn handle_connection(
         ("GET", "/api/v1/status") => {
             let shared = engine.snapshot_shared();
             #[derive(Serialize)]
-            struct DeviceSummary {
-                name: String,
-                simulated: bool,
-                battery_pct: Option<u8>,
-                has_rgb: bool,
-            }
-            #[derive(Serialize)]
             struct StatusResp {
                 ok: bool,
                 api_port: u16,
@@ -372,20 +474,7 @@ fn handle_connection(
                 active_signal: Option<ActiveSignalInfo>,
                 devices: Vec<DeviceSummary>,
             }
-            let devices = shared
-                .snapshots
-                .iter()
-                .map(|snap| DeviceSummary {
-                    name: if snap.name.trim().is_empty() {
-                        snap.product_name.clone()
-                    } else {
-                        snap.name.clone()
-                    },
-                    simulated: snap.simulated,
-                    battery_pct: snap.battery.as_ref().and_then(|b| b.percentage),
-                    has_rgb: snap.rgb.is_some(),
-                })
-                .collect();
+            let devices = build_device_summaries(&shared);
             write_json(
                 stream,
                 200,
@@ -399,40 +488,241 @@ fn handle_connection(
                 },
             );
         }
-        ("GET", "/api/v1/rgb/presets") => {
+        ("GET", "/api/v1/rgb/capabilities") => {
+            let shared = engine.snapshot_shared();
             #[derive(Serialize)]
-            struct PresetInfo {
+            struct EffectInfo {
                 name: &'static str,
-                label: String,
-                effect: SignalEffect,
-                color: String,
-                duration_ms: Option<u64>,
-                priority: i32,
+                label: &'static str,
+                description: &'static str,
+                uses_speed_ms: bool,
+                uses_secondary_color: bool,
+                uses_progress: bool,
             }
+            #[derive(Serialize)]
+            struct EndpointInfo {
+                method: &'static str,
+                path: &'static str,
+                description: &'static str,
+            }
+            #[derive(Serialize)]
+            struct CapabilitiesResp {
+                ok: bool,
+                api_version: &'static str,
+                base_url: String,
+                auth_required: bool,
+                cli_binary: &'static str,
+                active_profile: String,
+                active_signal: Option<ActiveSignalInfo>,
+                devices: Vec<DeviceSummary>,
+                effects: Vec<EffectInfo>,
+                color_formats: Vec<&'static str>,
+                presets: Vec<PresetInfo>,
+                endpoints: Vec<EndpointInfo>,
+            }
+            let effects = vec![
+                EffectInfo {
+                    name: "solid",
+                    label: "Fixe",
+                    description: "Couleur fixe uniforme sur les 8 LEDs",
+                    uses_speed_ms: false,
+                    uses_secondary_color: false,
+                    uses_progress: false,
+                },
+                EffectInfo {
+                    name: "blink",
+                    label: "Clignotement",
+                    description: "Alterne brutalement entre color et secondary_color/éteint",
+                    uses_speed_ms: true,
+                    uses_secondary_color: true,
+                    uses_progress: false,
+                },
+                EffectInfo {
+                    name: "flash",
+                    label: "Flash",
+                    description: "Double flash rapide puis pause",
+                    uses_speed_ms: true,
+                    uses_secondary_color: true,
+                    uses_progress: false,
+                },
+                EffectInfo {
+                    name: "pulse",
+                    label: "Pulsation",
+                    description: "Respiration douce entre secondary_color/éteint et color",
+                    uses_speed_ms: true,
+                    uses_secondary_color: true,
+                    uses_progress: false,
+                },
+                EffectInfo {
+                    name: "wave",
+                    label: "Vague",
+                    description: "Balayage animé le long des 8 LEDs",
+                    uses_speed_ms: true,
+                    uses_secondary_color: true,
+                    uses_progress: false,
+                },
+                EffectInfo {
+                    name: "progress",
+                    label: "Progression",
+                    description: "Barre de progression sur les 8 LEDs (progress: 0.0..=1.0)",
+                    uses_speed_ms: false,
+                    uses_secondary_color: true,
+                    uses_progress: true,
+                },
+            ];
+            let endpoints = vec![
+                EndpointInfo { method: "GET", path: "/api/v1/status", description: "État du serveur, profil, signal actif et souris" },
+                EndpointInfo { method: "GET", path: "/api/v1/rgb/capabilities", description: "Manifeste complet de découverte pour agents IA" },
+                EndpointInfo { method: "GET", path: "/api/v1/rgb/presets", description: "Liste des préréglages intégrés et personnalisés" },
+                EndpointInfo { method: "POST", path: "/api/v1/rgb/presets", description: "Crée ou met à jour un préréglage personnalisé persistant" },
+                EndpointInfo { method: "DELETE", path: "/api/v1/rgb/presets/<name>", description: "Supprime un préréglage personnalisé" },
+                EndpointInfo { method: "POST", path: "/api/v1/rgb/preset/<name>", description: "Active un préréglage (surcharges JSON optionnelles)" },
+                EndpointInfo { method: "POST", path: "/api/v1/rgb/signal", description: "Envoie un signal RGB libre (couleur, effet, durée, priorité)" },
+                EndpointInfo { method: "POST", path: "/api/v1/rgb/leds", description: "Pilote directement les 8 LEDs ([[r,g,b], ...])" },
+                EndpointInfo { method: "DELETE", path: "/api/v1/rgb/signal[/<id>]", description: "Efface un signal précis ou tous les signaux actifs" },
+                EndpointInfo { method: "POST", path: "/api/v1/rgb/clear", description: "Équivalent POST pour effacer un ou tous les signaux" },
+            ];
+            let devices = build_device_summaries(&shared);
+            let presets = collect_presets(&shared.custom_presets);
+            write_json(
+                stream,
+                200,
+                "OK",
+                &CapabilitiesResp {
+                    ok: true,
+                    api_version: "1",
+                    base_url: format!("http://127.0.0.1:{port}"),
+                    auth_required: expected_token.is_some(),
+                    cli_binary: "DFWGHub",
+                    active_profile: shared.active_profile,
+                    active_signal: shared.active_signal,
+                    devices,
+                    effects,
+                    color_formats: vec![
+                        "#RRGGBB",
+                        "[r,g,b]",
+                        "red|green|blue|cyan|yellow|orange|purple|pink|white|off (alias FR: rouge, vert, bleu, jaune, ambre, violet, rose, blanc, noir, eteint)",
+                    ],
+                    presets,
+                    endpoints,
+                },
+            );
+        }
+        ("GET", "/api/v1/rgb/presets") => {
+            let shared = engine.snapshot_shared();
             #[derive(Serialize)]
             struct PresetsResp {
                 ok: bool,
                 presets: Vec<PresetInfo>,
             }
-            let presets = SIGNAL_PRESET_NAMES
-                .iter()
-                .filter_map(|&name| {
-                    let sig = signal_preset(name)?;
-                    Some(PresetInfo {
-                        name,
-                        label: sig.display_label(),
-                        effect: sig.effect,
-                        color: model::format_rgb(sig.color),
-                        duration_ms: sig.duration_ms,
-                        priority: sig.priority,
-                    })
-                })
-                .collect();
+            let presets = collect_presets(&shared.custom_presets);
             write_json(stream, 200, "OK", &PresetsResp { ok: true, presets });
+        }
+        ("POST", "/api/v1/rgb/presets") => {
+            let payload: CustomPresetPayload = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(err) => {
+                    write_err(stream, 400, "Bad Request", &format!("JSON invalide : {err}"));
+                    return Ok(());
+                }
+            };
+            let slug = normalize_preset_name(&payload.name);
+            if slug.is_empty() {
+                write_err(stream, 400, "Bad Request", "nom de préréglage invalide");
+                return Ok(());
+            }
+            if RESERVED_SIGNAL_ACTIONS.contains(&slug.as_str()) {
+                write_err(stream, 400, "Bad Request", &format!("nom réservé : « {slug} »"));
+                return Ok(());
+            }
+            let color = match payload.color {
+                Some(ref val) => match parse_json_color(val) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        write_err(stream, 400, "Bad Request", &err);
+                        return Ok(());
+                    }
+                },
+                None => [255, 102, 0],
+            };
+            let secondary_color = match payload.secondary_color {
+                Some(ref val) => match parse_json_color(val) {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        write_err(stream, 400, "Bad Request", &err);
+                        return Ok(());
+                    }
+                },
+                None => None,
+            };
+            let effect = match payload.effect {
+                Some(ref raw) => match SignalEffect::parse(raw) {
+                    Some(e) => e,
+                    None => {
+                        write_err(stream, 400, "Bad Request", &format!("effet inconnu : « {raw} »"));
+                        return Ok(());
+                    }
+                },
+                None => SignalEffect::Pulse,
+            };
+            let preset = CustomRgbPreset {
+                name: slug,
+                label: payload.label.unwrap_or_default(),
+                description: payload.description.unwrap_or_default(),
+                color,
+                secondary_color,
+                effect,
+                speed_ms: payload.speed_ms.unwrap_or(500),
+                brightness: payload.brightness.unwrap_or(100),
+                duration_ms: payload.duration_ms.filter(|&d| d > 0),
+                priority: payload.priority.unwrap_or(55),
+                leds: payload.leds,
+            }
+            .normalized();
+            engine.send(Command::UpsertCustomPreset(preset.clone()));
+            #[derive(Serialize)]
+            struct UpsertResp {
+                ok: bool,
+                preset: CustomRgbPreset,
+            }
+            write_json(stream, 200, "OK", &UpsertResp { ok: true, preset });
+        }
+        ("DELETE", path) if path.starts_with("/api/v1/rgb/presets/") => {
+            let raw = &path["/api/v1/rgb/presets/".len()..];
+            let slug = normalize_preset_name(raw);
+            let exists = {
+                let shared = engine.snapshot_shared();
+                shared.custom_presets.iter().any(|p| p.name == slug)
+            };
+            if !exists {
+                write_err(
+                    stream,
+                    404,
+                    "Not Found",
+                    &format!("préréglage personnalisé introuvable : « {raw} »"),
+                );
+                return Ok(());
+            }
+            engine.send(Command::RemoveCustomPreset(slug.clone()));
+            write_json(
+                stream,
+                200,
+                "OK",
+                &serde_json::json!({ "ok": true, "deleted": slug }),
+            );
         }
         ("POST", path) if path.starts_with("/api/v1/rgb/preset/") => {
             let name = &path["/api/v1/rgb/preset/".len()..];
-            let Some(mut signal) = signal_preset(name) else {
+            let slug = normalize_preset_name(name);
+            let custom_match = {
+                let shared = engine.snapshot_shared();
+                shared
+                    .custom_presets
+                    .iter()
+                    .find(|p| p.name == slug)
+                    .map(CustomRgbPreset::to_signal)
+            };
+            let Some(mut signal) = custom_match.or_else(|| signal_preset(name)) else {
                 write_err(stream, 404, "Not Found", &format!("préréglage inconnu : « {name} »"));
                 return Ok(());
             };
@@ -573,6 +863,67 @@ mod tests {
         assert_eq!(code_ok, 200);
         auth_api.shutdown();
 
+        engine.shutdown();
+    }
+
+    #[test]
+    fn http_api_capabilities_and_custom_presets_crud() {
+        let engine = test_engine();
+        let api = RgbApiHandle::start(engine.clone(), 0, None).unwrap();
+        let port = api.port;
+
+        // GET /api/v1/rgb/capabilities
+        let (code, body) =
+            send_local_request(port, "GET", "/api/v1/rgb/capabilities", None, None).unwrap();
+        assert_eq!(code, 200, "body={body}");
+        assert!(body.contains("\"effects\""));
+        assert!(body.contains("\"presets\""));
+        assert!(body.contains("\"endpoints\""));
+
+        // Reserved name rejected
+        let bad = r##"{"name":"clear","color":"red","effect":"solid"}"##;
+        let (code, _) =
+            send_local_request(port, "POST", "/api/v1/rgb/presets", None, Some(bad)).unwrap();
+        assert_eq!(code, 400);
+
+        // Create custom preset
+        let create = r##"{"name":"deploy","label":"Déploiement","description":"Déploiement en cours","color":"#FF6600","effect":"pulse","duration_ms":8000,"priority":85}"##;
+        let (code, body) =
+            send_local_request(port, "POST", "/api/v1/rgb/presets", None, Some(create)).unwrap();
+        assert_eq!(code, 200, "body={body}");
+        assert!(engine::wait_until(&engine, Duration::from_secs(5), |s| {
+            s.custom_presets.iter().any(|p| p.name == "deploy")
+        }));
+
+        // GET /api/v1/rgb/presets lists custom preset
+        let (code, body) =
+            send_local_request(port, "GET", "/api/v1/rgb/presets", None, None).unwrap();
+        assert_eq!(code, 200, "body={body}");
+        assert!(body.contains("\"deploy\""));
+        assert!(body.contains("\"builtin\":false"));
+
+        // Trigger custom preset
+        let (code, body) =
+            send_local_request(port, "POST", "/api/v1/rgb/preset/deploy", None, None).unwrap();
+        assert_eq!(code, 200, "body={body}");
+        assert!(engine::wait_until(&engine, Duration::from_secs(5), |s| {
+            s.active_signal.as_ref().map(|a| a.id.as_str()) == Some("deploy")
+        }));
+
+        // Delete custom preset
+        let (code, body) =
+            send_local_request(port, "DELETE", "/api/v1/rgb/presets/deploy", None, None).unwrap();
+        assert_eq!(code, 200, "body={body}");
+        assert!(engine::wait_until(&engine, Duration::from_secs(5), |s| {
+            s.custom_presets.is_empty()
+        }));
+
+        // Deleting again returns 404
+        let (code, _) =
+            send_local_request(port, "DELETE", "/api/v1/rgb/presets/deploy", None, None).unwrap();
+        assert_eq!(code, 404);
+
+        api.shutdown();
         engine.shutdown();
     }
 }

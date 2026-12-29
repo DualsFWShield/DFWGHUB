@@ -90,6 +90,8 @@ pub enum Binding {
     SmartShiftToggle,
     /// Passe au profil logique suivant.
     ProfileNext,
+    /// Coupe ou réactive le micro Windows par défaut (WASAPI : Discord, jeux, navigateur).
+    MicMuteToggle,
 }
 
 impl Default for Binding {
@@ -111,6 +113,7 @@ impl Binding {
             Binding::DpiCycle => "Palier DPI suivant",
             Binding::SmartShiftToggle => "Basculer SmartShift",
             Binding::ProfileNext => "Profil suivant",
+            Binding::MicMuteToggle => "Basculer micro (Windows)",
         }
     }
 }
@@ -350,6 +353,18 @@ pub struct Profile {
     /// Réglage LIGHTSYNC appliqué automatiquement avec ce profil (optionnel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rgb: Option<RgbSetting>,
+    /// Paliers DPI (G8/G7) propres à ce profil (`None` = hérite du périphérique).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_stages: Option<Vec<u16>>,
+    /// Couleurs des paliers DPI propres à ce profil.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_stage_colors: Option<Vec<[u8; 3]>>,
+    /// Flash LED au changement de palier DPI propre à ce profil.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_flash_enabled: Option<bool>,
+    /// Cyclage en boucle G8/G7 propre à ce profil (`false` = butée min/max).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpi_cycle: Option<bool>,
     /// Liaisons de boutons, indexées par CID HID++ (ex. 0x0053 = bouton retour).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buttons: BTreeMap<u16, Binding>,
@@ -368,6 +383,10 @@ impl Profile {
             report_rate_hz: None,
             smart_shift: None,
             rgb: None,
+            dpi_stages: None,
+            dpi_stage_colors: None,
+            dpi_flash_enabled: None,
+            dpi_cycle: None,
             buttons: BTreeMap::new(),
             gshift_buttons: BTreeMap::new(),
         }
@@ -386,6 +405,17 @@ impl Profile {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
+    }
+
+    pub fn is_gshift_trigger(&self, cid: u16) -> bool {
+        matches!(self.buttons.get(&cid), Some(Binding::GShift))
+    }
+
+    pub fn gshift_trigger_cids(&self) -> Vec<u16> {
+        self.buttons
+            .iter()
+            .filter_map(|(&cid, b)| matches!(b, Binding::GShift).then_some(cid))
+            .collect()
     }
 }
 
@@ -861,6 +891,112 @@ pub fn signal_preset(name: &str) -> Option<RgbSignal> {
     Some(signal)
 }
 
+pub const RESERVED_SIGNAL_ACTIONS: &[&str] = &[
+    "status",
+    "clear",
+    "off",
+    "reset",
+    "custom",
+    "presets",
+    "capabilities",
+    "list",
+];
+
+pub fn normalize_preset_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        let mapped = match ch {
+            '-' | ' ' => '_',
+            c if c.is_ascii_alphanumeric() || c == '_' => c,
+            _ => continue,
+        };
+        if mapped == '_' && out.ends_with('_') {
+            continue;
+        }
+        out.push(mapped);
+    }
+    out.trim_matches('_').to_string()
+}
+
+pub fn signal_preset_description(name: &str) -> &'static str {
+    match name {
+        "attention" => "Agent bloqué : attend une validation, décision ou réponse utilisateur",
+        "done" => "Tâche longue ou génération terminée avec succès",
+        "working" => "Travail long, analyse ou génération en cours",
+        "build_ok" => "Compilation, lint ou tests réussis",
+        "build_fail" => "Compilation, lint ou tests échoués",
+        "warning" => "Avertissement non bloquant à vérifier",
+        "notify" => "Notification ponctuelle / information rapide",
+        _ => "",
+    }
+}
+
+/// Préréglage RGB personnalisé créé par l'utilisateur ou un agent IA.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomRgbPreset {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_signal_color")]
+    pub color: [u8; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub effect: SignalEffect,
+    #[serde(default = "default_signal_speed_ms")]
+    pub speed_ms: u32,
+    #[serde(default = "default_signal_brightness")]
+    pub brightness: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leds: Option<[[u8; 3]; 8]>,
+}
+
+impl CustomRgbPreset {
+    pub fn normalized(mut self) -> Self {
+        self.name = normalize_preset_name(&self.name);
+        self.label = self.label.trim().to_string();
+        self.description = self.description.trim().to_string();
+        self.speed_ms = self.speed_ms.clamp(120, 10_000);
+        self.brightness = self.brightness.min(100);
+        if self.duration_ms == Some(0) {
+            self.duration_ms = None;
+        }
+        self
+    }
+
+    pub fn display_label(&self) -> String {
+        if self.label.is_empty() {
+            self.name.clone()
+        } else {
+            self.label.clone()
+        }
+    }
+
+    pub fn to_signal(&self) -> RgbSignal {
+        RgbSignal {
+            id: self.name.clone(),
+            source: "custom_preset".into(),
+            label: Some(self.display_label()),
+            color: self.color,
+            secondary_color: self.secondary_color,
+            effect: self.effect,
+            speed_ms: self.speed_ms,
+            brightness: self.brightness,
+            duration_ms: self.duration_ms,
+            priority: self.priority,
+            progress: None,
+            leds: self.leds,
+        }
+        .normalized()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceSettings {
     /// Paliers parcourus par l'action « Palier DPI suivant ».
@@ -896,15 +1032,6 @@ impl Default for DeviceSettings {
     }
 }
 
-impl DeviceSettings {
-    pub fn stage_color(&self, index: usize) -> [u8; 3] {
-        self.dpi_stage_colors
-            .get(index)
-            .copied()
-            .unwrap_or(DEFAULT_DPI_STAGE_COLORS[index % DEFAULT_DPI_STAGE_COLORS.len()])
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
     /// Dernier profil actif (utilisé au démarrage et par la CLI).
@@ -934,6 +1061,9 @@ pub struct Config {
     /// Jeton facultatif requis par l'API RGB (`Authorization: Bearer` ou `X-DFWGHub-Token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rgb_api_token: Option<String>,
+    /// Préréglages RGB personnalisés créés par l'utilisateur ou les agents IA.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rgb_custom_presets: Vec<CustomRgbPreset>,
     /// Affiche la souris en rouge lorsque le micro Windows (WASAPI) est coupé.
     #[serde(default)]
     pub rgb_mic_mute_enabled: bool,
@@ -964,6 +1094,7 @@ impl Default for Config {
             rgb_api_enabled: true,
             rgb_api_port: DEFAULT_RGB_API_PORT,
             rgb_api_token: None,
+            rgb_custom_presets: Vec::new(),
             rgb_mic_mute_enabled: false,
             rgb_battery_alerts: false,
             global_hotkeys_enabled: true,
@@ -993,6 +1124,11 @@ impl Config {
             }
             profile.name = candidate.clone();
             seen.push(candidate);
+            // Interdit G-Shift imbriqué ou remap secondaire sur un déclencheur G-Shift.
+            let triggers = profile.gshift_trigger_cids();
+            profile
+                .gshift_buttons
+                .retain(|cid, binding| !matches!(binding, Binding::GShift) && !triggers.contains(cid));
         }
         if !self.profiles.iter().any(|p| p.name == self.active_profile) {
             self.active_profile = DEFAULT_PROFILE.to_string();
@@ -1013,6 +1149,111 @@ impl Config {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let mut deduped: Vec<CustomRgbPreset> = Vec::with_capacity(self.rgb_custom_presets.len());
+        for raw in self.rgb_custom_presets.drain(..) {
+            let preset = raw.normalized();
+            if preset.name.is_empty()
+                || RESERVED_SIGNAL_ACTIONS.contains(&preset.name.as_str())
+            {
+                continue;
+            }
+            if let Some(existing) = deduped.iter_mut().find(|p| p.name == preset.name) {
+                *existing = preset;
+            } else {
+                deduped.push(preset);
+            }
+        }
+        self.rgb_custom_presets = deduped;
+    }
+
+    pub fn resolve_signal_preset(&self, name: &str) -> Option<RgbSignal> {
+        let slug = normalize_preset_name(name);
+        if !slug.is_empty() {
+            if let Some(custom) = self.rgb_custom_presets.iter().find(|p| p.name == slug) {
+                return Some(custom.to_signal());
+            }
+        }
+        signal_preset(name)
+    }
+
+    pub fn upsert_custom_preset(
+        &mut self,
+        preset: CustomRgbPreset,
+    ) -> Result<CustomRgbPreset, String> {
+        let normalized = preset.normalized();
+        if normalized.name.is_empty() {
+            return Err("nom de préréglage invalide (caractères alphanumériques, - ou _ attendus)".to_string());
+        }
+        if RESERVED_SIGNAL_ACTIONS.contains(&normalized.name.as_str()) {
+            return Err(format!("nom réservé : « {} »", normalized.name));
+        }
+        if let Some(existing) = self
+            .rgb_custom_presets
+            .iter_mut()
+            .find(|p| p.name == normalized.name)
+        {
+            *existing = normalized.clone();
+        } else {
+            self.rgb_custom_presets.push(normalized.clone());
+        }
+        Ok(normalized)
+    }
+
+    pub fn remove_custom_preset(&mut self, name: &str) -> bool {
+        let slug = normalize_preset_name(name);
+        let before = self.rgb_custom_presets.len();
+        self.rgb_custom_presets.retain(|p| p.name != slug);
+        self.rgb_custom_presets.len() != before
+    }
+
+    pub fn effective_dpi_stages(&self, profile_name: &str, device_key: &str) -> Vec<u16> {
+        if let Some(stages) = self.profile(profile_name).and_then(|p| p.dpi_stages.as_ref()) {
+            return stages.clone();
+        }
+        self.devices
+            .get(device_key)
+            .map(|d| d.dpi_stages.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn effective_dpi_stage_colors(
+        &self,
+        profile_name: &str,
+        device_key: &str,
+        count: usize,
+    ) -> Vec<[u8; 3]> {
+        let profile_colors = self
+            .profile(profile_name)
+            .and_then(|p| p.dpi_stage_colors.as_ref());
+        let device_colors = self.devices.get(device_key).map(|d| &d.dpi_stage_colors);
+        (0..count)
+            .map(|i| {
+                profile_colors
+                    .and_then(|v| v.get(i).copied())
+                    .or_else(|| device_colors.and_then(|v| v.get(i).copied()))
+                    .unwrap_or(DEFAULT_DPI_STAGE_COLORS[i % DEFAULT_DPI_STAGE_COLORS.len()])
+            })
+            .collect()
+    }
+
+    pub fn effective_dpi_cycle(&self, profile_name: &str, device_key: &str) -> bool {
+        self.profile(profile_name)
+            .and_then(|p| p.dpi_cycle)
+            .or_else(|| self.devices.get(device_key).map(|d| d.dpi_cycle))
+            .unwrap_or(true)
+    }
+
+    pub fn effective_dpi_flash(&self, profile_name: &str, device_key: &str) -> bool {
+        self.profile(profile_name)
+            .and_then(|p| p.dpi_flash_enabled)
+            .or_else(|| self.devices.get(device_key).map(|d| d.dpi_flash_enabled))
+            .unwrap_or(false)
+    }
+
+    pub fn effective_rgb(&self, profile_name: &str, device_key: &str) -> Option<RgbSetting> {
+        self.profile(profile_name)
+            .and_then(|p| p.rgb)
+            .or_else(|| self.devices.get(device_key).and_then(|d| d.rgb))
     }
 
     pub fn profile(&self, name: &str) -> Option<&Profile> {
@@ -2191,5 +2432,170 @@ mod tests {
             Some(&Binding::Macro { macro_id: "ping-2".into() })
         );
         assert!(dst.profile("default-import").is_some());
+    }
+
+    #[test]
+    fn custom_rgb_presets_and_mic_toggle_roundtrip() {
+        let mut cfg = Config::default();
+        assert!(cfg
+            .upsert_custom_preset(CustomRgbPreset {
+                name: "clear".into(),
+                label: "Invalide".into(),
+                description: String::new(),
+                color: [255, 0, 0],
+                secondary_color: None,
+                effect: SignalEffect::Solid,
+                speed_ms: 500,
+                brightness: 100,
+                duration_ms: None,
+                priority: 10,
+                leds: None,
+            })
+            .is_err());
+        assert!(cfg
+            .upsert_custom_preset(CustomRgbPreset {
+                name: "capabilities".into(),
+                label: "Invalide".into(),
+                description: String::new(),
+                color: [255, 0, 0],
+                secondary_color: None,
+                effect: SignalEffect::Solid,
+                speed_ms: 500,
+                brightness: 100,
+                duration_ms: None,
+                priority: 10,
+                leds: None,
+            })
+            .is_err());
+
+        let saved = cfg
+            .upsert_custom_preset(CustomRgbPreset {
+                name: "Deploy-Prod!".into(),
+                label: "Déploiement".into(),
+                description: "Déploiement production en cours".into(),
+                color: [255, 102, 0],
+                secondary_color: None,
+                effect: SignalEffect::Pulse,
+                speed_ms: 700,
+                brightness: 90,
+                duration_ms: Some(15_000),
+                priority: 80,
+                leds: None,
+            })
+            .expect("custom preset valid");
+        assert_eq!(saved.name, "deploy_prod");
+        assert_eq!(
+            cfg.resolve_signal_preset("deploy-prod").map(|s| s.id),
+            Some("deploy_prod".into())
+        );
+
+        // Un préréglage personnalisé peut surcharger un built-in.
+        cfg.upsert_custom_preset(CustomRgbPreset {
+            name: "done".into(),
+            label: "Fini custom".into(),
+            description: "Override".into(),
+            color: [0, 200, 255],
+            secondary_color: None,
+            effect: SignalEffect::Solid,
+            speed_ms: 500,
+            brightness: 100,
+            duration_ms: Some(5_000),
+            priority: 75,
+            leds: None,
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_signal_preset("done").map(|s| s.color),
+            Some([0, 200, 255])
+        );
+        assert!(cfg.remove_custom_preset("done"));
+        assert_eq!(
+            cfg.resolve_signal_preset("done").map(|s| s.color),
+            Some([0, 235, 85])
+        );
+
+        cfg.profiles[0].buttons.insert(0x0052, Binding::MicMuteToggle);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.profiles[0].buttons.get(&0x0052),
+            Some(&Binding::MicMuteToggle)
+        );
+        assert_eq!(back.rgb_custom_presets.len(), 1);
+        assert_eq!(back.rgb_custom_presets[0].name, "deploy_prod");
+    }
+
+    #[test]
+    fn gshift_trigger_cannot_have_secondary_binding() {
+        let mut cfg = Config::default();
+        let profile = &mut cfg.profiles[0];
+        profile.buttons.insert(0x00C3, Binding::GShift);
+        profile.gshift_buttons.insert(0x00C3, Binding::ProfileNext);
+        profile.gshift_buttons.insert(0x0052, Binding::GShift);
+        profile.gshift_buttons.insert(0x0056, Binding::DpiCycle);
+        cfg.normalize();
+
+        let p = &cfg.profiles[0];
+        assert!(p.is_gshift_trigger(0x00C3));
+        assert_eq!(p.gshift_trigger_cids(), vec![0x00C3]);
+        assert!(!p.gshift_buttons.contains_key(&0x00C3));
+        assert!(!p.gshift_buttons.contains_key(&0x0052));
+        assert_eq!(p.gshift_buttons.get(&0x0056), Some(&Binding::DpiCycle));
+    }
+
+    #[test]
+    fn per_profile_sensor_and_rgb_resolution_roundtrips() {
+        let mut cfg = Config::default();
+        let dev_key = "sim:046d:c099";
+        let dev_rgb = RgbSetting {
+            color: [0, 100, 255],
+            enabled: true,
+            ..RgbSetting::default()
+        };
+        cfg.devices.insert(
+            dev_key.to_string(),
+            DeviceSettings {
+                dpi_stages: vec![800, 1600],
+                dpi_stage_colors: vec![[1, 2, 3], [4, 5, 6]],
+                dpi_flash_enabled: false,
+                dpi_cycle: true,
+                report_rate_hz: Some(1000),
+                rgb: Some(dev_rgb),
+            },
+        );
+        // Profil par défaut sans surcharge → hérite du périphérique.
+        assert_eq!(cfg.effective_dpi_stages(DEFAULT_PROFILE, dev_key), vec![800, 1600]);
+        assert!(cfg.effective_dpi_cycle(DEFAULT_PROFILE, dev_key));
+        assert!(!cfg.effective_dpi_flash(DEFAULT_PROFILE, dev_key));
+        assert_eq!(cfg.effective_rgb(DEFAULT_PROFILE, dev_key), Some(dev_rgb));
+
+        let mut valo = Profile::default_profile();
+        valo.name = "VALO".into();
+        valo.dpi_stages = Some(vec![400, 800, 1600]);
+        valo.dpi_stage_colors = Some(vec![[255, 0, 0]]);
+        valo.dpi_flash_enabled = Some(true);
+        valo.dpi_cycle = Some(false);
+        let valo_rgb = RgbSetting {
+            color: [255, 70, 85],
+            enabled: true,
+            ..RgbSetting::default()
+        };
+        valo.rgb = Some(valo_rgb);
+        cfg.add_profile(valo);
+
+        assert_eq!(cfg.effective_dpi_stages("VALO", dev_key), vec![400, 800, 1600]);
+        assert_eq!(
+            cfg.effective_dpi_stage_colors("VALO", dev_key, 2)[0],
+            [255, 0, 0]
+        );
+        assert!(!cfg.effective_dpi_cycle("VALO", dev_key));
+        assert!(cfg.effective_dpi_flash("VALO", dev_key));
+        assert_eq!(cfg.effective_rgb("VALO", dev_key), Some(valo_rgb));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.effective_dpi_stages("VALO", dev_key), vec![400, 800, 1600]);
+        assert!(!back.effective_dpi_cycle("VALO", dev_key));
+        assert!(back.effective_dpi_flash("VALO", dev_key));
     }
 }

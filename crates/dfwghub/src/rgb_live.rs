@@ -745,6 +745,23 @@ mod imp {
                 }
             }
         }
+
+        pub fn toggle_mute(&mut self) -> Result<bool, String> {
+            self.ensure_init();
+            let Some(ep) = self.endpoint.as_ref() else {
+                return Err("aucun périphérique micro Windows par défaut détecté".to_string());
+            };
+            unsafe {
+                let current = ep
+                    .GetMute()
+                    .map_err(|e| format!("lecture état micro impossible : {e}"))?
+                    .as_bool();
+                let next = !current;
+                ep.SetMute(next, std::ptr::null())
+                    .map_err(|e| format!("bascule micro impossible : {e}"))?;
+                Ok(next)
+            }
+        }
     }
 }
 
@@ -787,6 +804,10 @@ mod imp {
     impl MicMuteMonitor {
         pub fn is_muted(&mut self) -> Option<bool> {
             None
+        }
+
+        pub fn toggle_mute(&mut self) -> Result<bool, String> {
+            Err("Bascule micro indisponible hors Windows.".to_string())
         }
     }
 }

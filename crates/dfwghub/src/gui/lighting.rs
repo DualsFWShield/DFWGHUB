@@ -247,13 +247,11 @@ impl GHubApp {
 
         // Synchronise la config éditée avec celle du périphérique courant.
         let snap_key = snap.key.clone();
-        let sync_key = format!("{snap_key}:{}", self.device_idx);
+        let sync_key = format!("{}:{snap_key}:{}", self.profile_name, self.device_idx);
         if self.rgb_setting.as_ref().map(|(key, _)| key.as_str()) != Some(sync_key.as_str()) {
             let setting = self
                 .config
-                .devices
-                .get(&snap_key)
-                .and_then(|d| d.rgb)
+                .effective_rgb(&self.profile_name, &snap_key)
                 .unwrap_or_default()
                 .normalized();
             self.rgb_hex_edit = model::format_rgb(setting.color);
@@ -1066,6 +1064,7 @@ impl GHubApp {
                 .to_string();
 
         let automations = self.lighting_automations_box(shared, pal, window, cx);
+        let custom_presets = self.lighting_custom_presets_box(shared, pal, window, cx);
 
         let body = v_flex()
             .w_full()
@@ -1107,6 +1106,8 @@ impl GHubApp {
                     .child(test_chips),
             )
             .child(divider(pal))
+            .child(custom_presets)
+            .child(divider(pal))
             .child(self.lighting_snippet_box("copy-cli", "CLI — agent IA", cli_snippet, pal, cx))
             .child(self.lighting_snippet_box("copy-ps", "HTTP — PowerShell", ps_snippet, pal, cx))
             .child(self.lighting_snippet_box(
@@ -1131,6 +1132,138 @@ impl GHubApp {
             Some(status_badge.into_any_element()),
             body,
         )
+    }
+
+    #[inline(never)]
+    fn lighting_custom_presets_box(
+        &mut self,
+        shared: &SharedState,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name_input = self.input(
+            "custom_preset_name",
+            self.custom_preset_name_edit.clone(),
+            "ex. deploy",
+            window,
+            cx,
+        );
+        let color_input = self.input(
+            "custom_preset_color",
+            self.custom_preset_color_edit.clone(),
+            "#FF6600",
+            window,
+            cx,
+        );
+        let desc_input = self.input(
+            "custom_preset_desc",
+            self.custom_preset_desc_edit.clone(),
+            "Quand (ex. Déploiement en cours)",
+            window,
+            cx,
+        );
+
+        let mut list_row = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
+        for (idx, preset) in self.config.rgb_custom_presets.iter().enumerate() {
+            let trigger_name = preset.name.clone();
+            let delete_name = preset.name.clone();
+            let selected = shared
+                .active_signal
+                .as_ref()
+                .is_some_and(|sig| sig.id == preset.name);
+            list_row = list_row.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        color_chip(
+                            ("custom-sig-test", idx),
+                            preset.display_label(),
+                            preset.color,
+                            selected,
+                            pal,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_test_signal(&trigger_name, cx);
+                        })),
+                    )
+                    .child(
+                        control_button(("custom-sig-del", idx))
+                            .ghost()
+                            .icon(icon("x"))
+                            .tooltip(format!("Supprimer « {} »", preset.name))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_custom_preset(delete_name.clone(), cx);
+                            })),
+                    ),
+            );
+        }
+
+        let mut effect_row = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+        for (idx, (eff, label)) in [
+            (crate::model::SignalEffect::Solid, "Fixe"),
+            (crate::model::SignalEffect::Blink, "Clignote"),
+            (crate::model::SignalEffect::Flash, "Flash"),
+            (crate::model::SignalEffect::Pulse, "Pulse"),
+            (crate::model::SignalEffect::Wave, "Vague"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let eff = *eff;
+            effect_row = effect_row.child(
+                chip(
+                    ("custom-sig-eff", idx),
+                    *label,
+                    self.custom_preset_effect == eff,
+                    pal,
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_custom_preset_effect(eff, cx);
+                })),
+            );
+        }
+
+        let mut box_col = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(muted(
+                "Préréglages personnalisés (exposés dans GET /api/v1/rgb/capabilities)",
+                pal,
+            ));
+        if self.config.rgb_custom_presets.is_empty() {
+            box_col = box_col.child(muted(
+                "Aucun préréglage personnalisé. Ajoutez-en ici ou via POST /api/v1/rgb/presets.",
+                pal,
+            ));
+        } else {
+            box_col = box_col.child(list_row);
+        }
+        box_col
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().w(px(120.)).child(control_input(&name_input)))
+                    .child(div().w(px(96.)).child(control_input(&color_input)))
+                    .child(div().flex_1().min_w(px(160.)).child(control_input(&desc_input)))
+                    .child(
+                        control_button("custom-sig-add")
+                            .outline()
+                            .icon(icon("plus"))
+                            .label("Ajouter")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_custom_preset(window, cx);
+                            })),
+                    ),
+            )
+            .child(effect_row)
     }
 
     #[inline(never)]
@@ -1209,7 +1342,7 @@ impl GHubApp {
                     .gap_3()
                     .child(
                         toggle("rgb-mic-mute", self.config.rgb_mic_mute_enabled)
-                            .label("Micro muté (WASAPI)")
+                            .label("Micro muté (Windows / WASAPI)")
                             .accessibility_label("Afficher la souris en rouge quand le micro est coupé")
                             .on_click(Self::on_switch(cx, |this, checked, _, cx| {
                                 this.set_rgb_mic_mute_enabled(checked, cx);

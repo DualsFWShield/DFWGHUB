@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::devops::{discover_devices, ManagedDevice};
 use crate::model::{
-    self, Binding, Config, MacroDef, MacroPlayMode, RgbAnimationKind, RgbMode, RgbPresetEffect,
-    RgbSetting, RgbSignal, SignalEffect, DEFAULT_PROFILE,
+    self, Binding, Config, CustomRgbPreset, MacroDef, MacroPlayMode, RgbAnimationKind, RgbMode,
+    RgbPresetEffect, RgbSetting, RgbSignal, SignalEffect, DEFAULT_PROFILE,
 };
 use crate::platform::{self, MouseButton};
 use crate::rgb_live;
@@ -153,6 +153,10 @@ pub struct SharedState {
     pub pomodoro: Option<PomodoroStatus>,
     /// Signal RGB externe actuellement prioritaire (API HTTP / CLI / agent IA).
     pub active_signal: Option<ActiveSignalInfo>,
+    /// Préréglages RGB personnalisés (synchronisés avec l'API et la config).
+    pub custom_presets: Vec<CustomRgbPreset>,
+    /// Compteur incrémenté lorsque l'API modifie les préréglages personnalisés.
+    pub custom_presets_rev: u64,
     /// État du serveur HTTP local de l'API RGB.
     pub rgb_api_status: RgbApiStatus,
     /// Sonde de test (mappage + mode relus sur le périphérique simulé).
@@ -195,6 +199,8 @@ impl SharedState {
             battery_estimate_hours: None,
             pomodoro: None,
             active_signal: None,
+            custom_presets: Vec::new(),
+            custom_presets_rev: 0,
             rgb_api_status: RgbApiStatus::default(),
             #[cfg(test)]
             test_probe: None,
@@ -219,6 +225,7 @@ pub enum HostAction {
     DpiCycle,
     SmartShiftToggle,
     ProfileNext,
+    MicMuteToggle,
 }
 
 /// Commandes envoyées au thread moteur.
@@ -250,6 +257,10 @@ pub enum Command {
     SetRgbSignal(RgbSignal),
     /// Efface un signal externe (`Some(id)`) ou tous les signaux (`None`).
     ClearRgbSignal(Option<String>),
+    /// Crée ou met à jour un préréglage RGB personnalisé persistant.
+    UpsertCustomPreset(CustomRgbPreset),
+    /// Supprime un préréglage RGB personnalisé.
+    RemoveCustomPreset(String),
     /// Met à jour l'état publié du serveur HTTP local RGB.
     SetRgbApiStatus(RgbApiStatus),
     ApplyProfile { device: usize, name: String },
@@ -309,7 +320,9 @@ impl EngineHandle {
 pub fn spawn(demo: bool, mut config: Config) -> EngineHandle {
     config.normalize();
     let active = config.active_profile.clone();
-    let shared = Arc::new(Mutex::new(SharedState::new(active.clone())));
+    let mut shared_init = SharedState::new(active.clone());
+    shared_init.custom_presets = config.rgb_custom_presets.clone();
+    let shared = Arc::new(Mutex::new(shared_init));
     let routing = Arc::new(RwLock::new(RoutingState {
         enabled: config.routing_enabled,
         bindings: config.profile(&active).map(|p| p.buttons.clone()).unwrap_or_default(),
@@ -703,7 +716,7 @@ impl Worker {
             .iter()
             .enumerate()
             .filter_map(|(idx, snap)| {
-                let setting = self.config.devices.get(&snap.key)?.rgb?;
+                let setting = self.config.effective_rgb(&self.active_profile, &snap.key)?;
                 if setting.enabled && snap.rgb.is_some() {
                     Some((idx, setting))
                 } else {
@@ -741,6 +754,11 @@ impl Worker {
         self.sync_remap();
         for idx in 0..self.devices.len() {
             self.ensure_report_rate(idx, true);
+        }
+        if let Some(dpi) = self.config.profile(&self.active_profile).and_then(|p| p.dpi) {
+            if !self.devices.is_empty() {
+                self.op_set_dpi(0, dpi);
+            }
         }
         let win_lighting_active = !self.demo
             && crate::rgb_live::windows_dynamic_lighting_enabled() == Some(true);
@@ -870,13 +888,15 @@ impl Worker {
         }
     }
 
-    fn tick_mic_mute(&mut self) {
-        let muted = self.mic_monitor.is_muted();
+    fn apply_mic_mute_state(&mut self, muted: Option<bool>) {
         if muted == self.last_mic_muted {
             return;
         }
         self.last_mic_muted = muted;
         self.shared.lock().unwrap().mic_muted = muted;
+        if !self.config.rgb_mic_mute_enabled {
+            return;
+        }
         if muted == Some(true) {
             self.op_set_rgb_signal(RgbSignal {
                 id: "sys_mic_mute".into(),
@@ -895,6 +915,43 @@ impl Worker {
         } else {
             self.op_clear_rgb_signal(Some("sys_mic_mute".into()));
         }
+    }
+
+    fn toggle_mic_mute(&mut self) {
+        if self.demo {
+            let next = !self.last_mic_muted.unwrap_or(false);
+            self.apply_mic_mute_state(Some(next));
+            self.log(
+                LogLevel::Info,
+                if next {
+                    "Micro Windows coupé (démo)."
+                } else {
+                    "Micro Windows réactivé (démo)."
+                },
+            );
+            return;
+        }
+        match self.mic_monitor.toggle_mute() {
+            Ok(next) => {
+                self.apply_mic_mute_state(Some(next));
+                self.log(
+                    LogLevel::Info,
+                    if next {
+                        "Micro Windows coupé (WASAPI)."
+                    } else {
+                        "Micro Windows réactivé (WASAPI)."
+                    },
+                );
+            }
+            Err(err) => {
+                self.log(LogLevel::Warn, format!("Bascule micro : {err}"));
+            }
+        }
+    }
+
+    fn tick_mic_mute(&mut self) {
+        let muted = self.mic_monitor.is_muted();
+        self.apply_mic_mute_state(muted);
     }
 
     fn tick_pomodoro(&mut self) {
@@ -1016,6 +1073,37 @@ impl Worker {
             Command::ReleaseRgb { device } => self.op_release_rgb(device),
             Command::SetRgbSignal(signal) => self.op_set_rgb_signal(signal),
             Command::ClearRgbSignal(id) => self.op_clear_rgb_signal(id),
+            Command::UpsertCustomPreset(preset) => match self.config.upsert_custom_preset(preset) {
+                Ok(saved) => {
+                    let mut shared = self.shared.lock().unwrap();
+                    shared.custom_presets = self.config.rgb_custom_presets.clone();
+                    shared.custom_presets_rev += 1;
+                    drop(shared);
+                    if !self.demo {
+                        let _ = model::save_config(&self.config);
+                    }
+                    self.log(
+                        LogLevel::Ok,
+                        format!("Préréglage RGB personnalisé enregistré : « {} ».", saved.name),
+                    );
+                }
+                Err(err) => self.log(LogLevel::Warn, format!("Préréglage RGB invalide : {err}")),
+            },
+            Command::RemoveCustomPreset(name) => {
+                if self.config.remove_custom_preset(&name) {
+                    let mut shared = self.shared.lock().unwrap();
+                    shared.custom_presets = self.config.rgb_custom_presets.clone();
+                    shared.custom_presets_rev += 1;
+                    drop(shared);
+                    if !self.demo {
+                        let _ = model::save_config(&self.config);
+                    }
+                    self.log(
+                        LogLevel::Info,
+                        format!("Préréglage RGB personnalisé supprimé : « {name} »."),
+                    );
+                }
+            }
             Command::SetRgbApiStatus(status) => {
                 self.shared.lock().unwrap().rgb_api_status = status;
             }
@@ -1038,6 +1126,7 @@ impl Worker {
             self.shared.lock().unwrap().active_profile = self.active_profile.clone();
         }
         self.sync_routing();
+        self.shared.lock().unwrap().custom_presets = self.config.rgb_custom_presets.clone();
         // Active, met à jour ou arrête le remap universel selon l'interrupteur
         // « Activer les remappings » (les liaisons sont relues à chaque appui).
         self.sync_remap();
@@ -1172,9 +1261,14 @@ impl Worker {
         let win_lighting_active = !self.demo
             && crate::rgb_live::windows_dynamic_lighting_enabled() == Some(true);
         if !win_lighting_active {
-            if let Some(setting) = profile.rgb.filter(|s| s.enabled) {
-                self.op_apply_rgb(device, setting);
-                applied += 1;
+            if let Some(setting) = profile.rgb {
+                if setting.enabled {
+                    self.op_apply_rgb(device, setting);
+                    applied += 1;
+                } else if self.rgb_claimed.contains(&device) || self.rgb_active.contains_key(&device)
+                {
+                    self.op_release_rgb(device);
+                }
             } else if let Some(key) = self.devices.get(device).map(|d| d.descriptor.key()) {
                 if let Some(default_rgb) = self
                     .config
@@ -1205,6 +1299,7 @@ impl Worker {
                 let next = self.config.next_profile_name(&self.active_profile);
                 self.switch_profile(&next, true);
             }
+            HostAction::MicMuteToggle => self.toggle_mic_mute(),
         }
     }
 
@@ -1216,12 +1311,8 @@ impl Worker {
             self.log(LogLevel::Warn, "Palier DPI : aucun périphérique.");
             return;
         };
-        let (mut stages, dpi_cycle) = self
-            .config
-            .devices
-            .get(&key)
-            .map(|settings| (settings.dpi_stages.clone(), settings.dpi_cycle))
-            .unwrap_or_else(|| (Vec::new(), true));
+        let mut stages = self.config.effective_dpi_stages(&self.active_profile, &key);
+        let dpi_cycle = self.config.effective_dpi_cycle(&self.active_profile, &key);
         stages.sort_unstable();
         stages.dedup();
         if stages.is_empty() {
@@ -1290,12 +1381,14 @@ impl Worker {
         };
         self.manual_dpi_stage.insert(0, next);
         self.op_set_dpi(0, stages[next]);
-        let (flash_enabled, color) = self
+        let flash_enabled = self.config.effective_dpi_flash(&self.active_profile, &key);
+        let colors = self
             .config
-            .devices
-            .get(&key)
-            .map(|settings| (settings.dpi_flash_enabled, settings.stage_color(next)))
-            .unwrap_or((false, model::DEFAULT_DPI_STAGE_COLORS[0]));
+            .effective_dpi_stage_colors(&self.active_profile, &key, stages.len());
+        let color = colors
+            .get(next)
+            .copied()
+            .unwrap_or(model::DEFAULT_DPI_STAGE_COLORS[0]);
         let win_lighting_active = !self.demo
             && crate::rgb_live::windows_dynamic_lighting_enabled() == Some(true);
         if flash_enabled && !win_lighting_active {
@@ -1641,6 +1734,9 @@ impl Worker {
         let Some(profile) = self.config.profile(&self.active_profile) else {
             return Binding::Passthrough;
         };
+        if profile.is_gshift_trigger(cid) {
+            return Binding::GShift;
+        }
         if self.remap.as_ref().is_some_and(|s| s.gshift_active) {
             if let Some(binding) = profile.gshift_buttons.get(&cid) {
                 return binding.clone();
@@ -1850,6 +1946,7 @@ impl Worker {
                 let next = self.config.next_profile_name(&self.active_profile);
                 self.switch_profile(&next, true);
             }
+            Binding::MicMuteToggle => self.toggle_mic_mute(),
         }
     }
 
@@ -3883,6 +3980,55 @@ mod tests {
         let est = estimate_battery_hours(&hist).unwrap();
         assert!((est - 15.0).abs() < 0.1, "est={est}");
 
+        handle.shutdown();
+    }
+
+    #[test]
+    fn per_profile_dpi_stages_and_rgb_switch_cleanly() {
+        let mut config = Config::default();
+        let mut valo = Profile::default_profile();
+        valo.name = "VALO".into();
+        valo.dpi = Some(800);
+        valo.dpi_stages = Some(vec![400, 800, 1600]);
+        valo.dpi_cycle = Some(false);
+        valo.rgb = Some(RgbSetting {
+            color: [255, 70, 85],
+            enabled: true,
+            ..RgbSetting::default()
+        });
+        config.add_profile(valo);
+
+        let mut bureau = Profile::default_profile();
+        bureau.name = "Bureau".into();
+        bureau.dpi = Some(2400);
+        bureau.dpi_stages = Some(vec![1200, 2400]);
+        bureau.dpi_cycle = Some(true);
+        bureau.rgb = Some(RgbSetting {
+            color: [0, 229, 255],
+            enabled: true,
+            ..RgbSetting::default()
+        });
+        config.add_profile(bureau);
+
+        let handle = ready_engine(true, config);
+        handle.send(Command::ApplyProfile { device: 0, name: "VALO".into() });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_profile == "VALO" && dpi_of(s, 0) == Some(800)
+        }));
+        handle.send(Command::HostAction(HostAction::DpiCycle));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(1600)));
+        // Clamp actif : ne boucle pas vers 400.
+        handle.send(Command::HostAction(HostAction::DpiCycle));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(1600)));
+
+        handle.send(Command::ApplyProfile { device: 0, name: "Bureau".into() });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_profile == "Bureau" && dpi_of(s, 0) == Some(2400)
+        }));
+        assert_eq!(
+            handle.snapshot_shared().snapshots[0].rgb.as_ref().and_then(|r| r.last_color),
+            Some([0, 229, 255])
+        );
         handle.shutdown();
     }
 }

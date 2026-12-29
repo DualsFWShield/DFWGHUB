@@ -5,6 +5,7 @@ use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
@@ -146,8 +147,16 @@ impl GHubApp {
             if profile.smart_shift.is_some() {
                 tags.push("SmartShift".to_string());
             }
+            if let Some(stages) = &profile.dpi_stages {
+                if !stages.is_empty() {
+                    tags.push(format!("{} palier(s)", stages.len()));
+                }
+            }
             if !profile.buttons.is_empty() {
                 tags.push(format!("{} bouton(s)", profile.buttons.len()));
+            }
+            if !profile.gshift_buttons.is_empty() {
+                tags.push(format!("{} G-Shift", profile.gshift_buttons.len()));
             }
             let selected = self.profile_name == profile.name;
             let name_owned = profile.name.clone();
@@ -215,7 +224,7 @@ impl GHubApp {
                 row = row.child(badge(cx, "ACTIF", Tone::Success));
             }
             list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                this.select_profile_for_edit(name_owned.clone(), cx)
+                this.switch_active_profile(name_owned.clone(), cx)
             })));
         }
 
@@ -252,6 +261,14 @@ impl GHubApp {
                             .outline()
                             .label("Créer")
                             .on_click(cx.listener(|this, _, window, cx| this.create_profile(window, cx))),
+                    )
+                    .child(
+                        control_button("profile-duplicate")
+                            .outline()
+                            .icon(icon("copy"))
+                            .label("Dupliquer")
+                            .tooltip("Duplique le profil actif avec tous ses réglages et liaisons")
+                            .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected_profile(cx))),
                     )
                     .child(
                         control_button("profile-delete")
@@ -599,16 +616,47 @@ impl GHubApp {
                 }
                 col = col.child(rgb_row);
 
+                let has_custom_stages = existing.dpi_stages.is_some()
+                    || existing.dpi_stage_colors.is_some()
+                    || existing.dpi_cycle.is_some()
+                    || existing.dpi_flash_enabled.is_some();
+                let stages_summary = match &existing.dpi_stages {
+                    Some(v) if !v.is_empty() => v
+                        .iter()
+                        .map(|d| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" / "),
+                    _ => "hérités du périphérique".to_string(),
+                };
                 col = col
                     .child(widgets::divider(pal))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(muted(
+                                format!("Paliers DPI (G8/G7) : {stages_summary}"),
+                                pal,
+                            ))
+                            .when(has_custom_stages, |this| {
+                                this.child(
+                                    control_button("profile-stages-reset")
+                                        .ghost()
+                                        .label("Réinitialiser")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reset_profile_dpi_stages(cx);
+                                        })),
+                                )
+                            }),
+                    )
                     .child(muted(
                         format!(
-                            "Liaisons de boutons : {} (onglet Boutons & macros)",
-                            if existing.buttons.is_empty() {
-                                "aucune".to_string()
-                            } else {
-                                format!("{} action(s)", existing.buttons.len())
-                            }
+                            "Liaisons : {} primaire(s) · {} G-Shift (onglet Boutons)",
+                            existing.buttons.len(),
+                            existing.gshift_buttons.len()
                         ),
                         pal,
                     ));
@@ -633,7 +681,7 @@ impl GHubApp {
                     apply_row = apply_row.child(muted("Aucun périphérique détecté.", pal));
                 }
                 col = col.child(apply_row).child(muted(
-                    "Le profil est enregistré automatiquement à chaque modification. « Appliquer au périphérique » rend le profil actif et envoie DPI, taux et SmartShift forcés.",
+                    "Tous les réglages modifiés dans Capteurs, Éclairage et Boutons sont enregistrés automatiquement dans le profil actif.",
                     pal,
                 ));
                 col.into_any_element()

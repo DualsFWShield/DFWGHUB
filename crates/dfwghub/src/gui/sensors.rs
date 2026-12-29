@@ -16,7 +16,7 @@ use super::widgets::{
     toggle,
 };
 use super::{GHubApp, SliderKind};
-use crate::engine::{Command, SharedState};
+use crate::engine::SharedState;
 
 impl GHubApp {
     pub(super) fn sensors_view(
@@ -42,8 +42,8 @@ impl GHubApp {
                 .child("Non pris en charge (ADJUSTABLE_DPI et EXTENDED_ADJUSTABLE_DPI absentes).")
                 .into_any_element(),
             Some(dpi) => {
-                let sync_key = format!("{}:{}", snap.key, dpi.x);
-                let slider_key = format!("dpi:{}:{}:{}", snap.key, dpi.min(), dpi.max());
+                let sync_key = format!("{}:{}:{}", self.profile_name, snap.key, dpi.x);
+                let slider_key = format!("dpi:{}:{}:{}:{}", self.profile_name, snap.key, dpi.min(), dpi.max());
                 if self.dpi_edit_key != sync_key {
                     self.dpi_edit_key = sync_key;
                     self.dpi_edit = dpi.x;
@@ -157,22 +157,20 @@ impl GHubApp {
         };
 
         // ---------- Paliers DPI (G8 / G7) ----------
-        let (stages, dpi_cycle, dpi_flash, stage_colors) = self
+        let stages = self
             .config
-            .devices
-            .get(&snap.key)
-            .map(|settings| {
-                let colors: Vec<[u8; 3]> = (0..settings.dpi_stages.len())
-                    .map(|i| settings.stage_color(i))
-                    .collect();
-                (
-                    settings.dpi_stages.clone(),
-                    settings.dpi_cycle,
-                    settings.dpi_flash_enabled,
-                    colors,
-                )
-            })
-            .unwrap_or_else(|| (Vec::new(), true, false, Vec::new()));
+            .effective_dpi_stages(&self.profile_name, &snap.key);
+        let dpi_cycle = self
+            .config
+            .effective_dpi_cycle(&self.profile_name, &snap.key);
+        let dpi_flash = self
+            .config
+            .effective_dpi_flash(&self.profile_name, &snap.key);
+        let stage_colors = self.config.effective_dpi_stage_colors(
+            &self.profile_name,
+            &snap.key,
+            stages.len(),
+        );
         let current_dpi = snap.dpi.as_ref().map(|d| d.x);
         let stages_content: AnyElement = if stages.is_empty() {
             muted(
@@ -431,7 +429,7 @@ impl GHubApp {
                 .child("Non pris en charge (SMART_SHIFT, SMART_SHIFT_ENHANCED et crantage HIRES_WHEEL absents).")
                 .into_any_element(),
             Some(shift) => {
-                let sync_key = format!("{}:{}:{}", snap.key, shift.mode, shift.threshold);
+                let sync_key = format!("{}:{}:{}:{}", self.profile_name, snap.key, shift.mode, shift.threshold);
                 let read_only =
                     shift.feature == logi_hid::protocol::feature_id::HIRES_WHEEL;
                 if self.ss_edit_key != sync_key {
@@ -444,7 +442,7 @@ impl GHubApp {
                     // le curseur n'est pas recréé pendant qu'on le fait glisser.
                     self.slider_entity(
                         SliderKind::SmartShift,
-                        format!("ss:{}:{}:{}", snap.key, shift.mode, shift.threshold),
+                        format!("ss:{}:{}:{}:{}", self.profile_name, snap.key, shift.mode, shift.threshold),
                         1.0,
                         100.0,
                         1.0,
@@ -496,15 +494,7 @@ impl GHubApp {
                         modes = modes.child(
                             chip(("ss-mode", mode as usize), label, selected, pal).on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.ss_mode = mode;
-                                    let device = this.device_idx;
-                                    let threshold = this.ss_threshold;
-                                    this.engine.send(Command::SetSmartShift {
-                                        device,
-                                        mode,
-                                        threshold,
-                                    });
-                                    cx.notify();
+                                    this.set_smart_shift_mode(mode, cx);
                                 }),
                             ),
                         );
@@ -594,10 +584,18 @@ impl GHubApp {
             .size_full()
             .gap_3()
             .child(
-                v_flex()
+                h_flex()
                     .flex_shrink_0()
                     .w_full()
-                    .child(self.view_title("Capteurs & molette", pal)),
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(self.view_title("Capteurs & molette", pal))
+                    .child(badge(
+                        cx,
+                        format!("Profil : {} · Auto-enregistré", self.profile_name),
+                        Tone::Accent,
+                    )),
             )
             .child(Self::scroll_area(
                 "scroll-sensors",

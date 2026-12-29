@@ -515,8 +515,22 @@ pub fn run(demo: bool, start_minimized: bool) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingTarget {
+    Direct(u16),
+    MultiSlot(u16, usize),
+}
+
+impl BindingTarget {
+    pub(super) fn cid(self) -> u16 {
+        match self {
+            BindingTarget::Direct(cid) | BindingTarget::MultiSlot(cid, _) => cid,
+        }
+    }
+}
+
 pub(super) enum FilePickTarget {
-    BindingApp(u16),
+    BindingApp(BindingTarget),
     MacroAppStep(usize),
     ExportBundle,
     ImportBundle,
@@ -551,11 +565,12 @@ pub struct GHubApp {
     buttons_diagram_side: bool,
     buttons_key_cat: usize,
     buttons_gshift_layer: bool,
+    multi_active_slot: usize,
     profile_name: String,
     macro_idx: usize,
     new_macro_name: String,
     step_sync_sig: String,
-    key_capture_rx: Option<(u16, mpsc::Receiver<Result<String, String>>)>,
+    key_capture_rx: Option<(BindingTarget, mpsc::Receiver<Result<String, String>>)>,
     file_pick_rx: Option<(FilePickTarget, mpsc::Receiver<Option<String>>)>,
     macro_recorder: Option<platform::MacroRecorderHandle>,
     macro_record_delays: bool,
@@ -572,6 +587,11 @@ pub struct GHubApp {
     rgb_conflicts_checked: Instant,
     rgb_tab_api: bool,
     rgb_api_port_edit: String,
+    custom_preset_name_edit: String,
+    custom_preset_color_edit: String,
+    custom_preset_desc_edit: String,
+    custom_preset_effect: SignalEffect,
+    seen_presets_rev: u64,
     hotkey_clear_edit: String,
     hotkey_profile_edit: String,
     // Onglet Profils & applications.
@@ -581,6 +601,9 @@ pub struct GHubApp {
     profile_edit_key: String,
     profile_app_edit: String,
     profile_title_edit: String,
+    profile_menu_open: bool,
+    last_seen_active_profile: String,
+    pending_profile_switch: Option<String>,
     // Testeur Hz & clics (Capteurs, actif uniquement à la demande).
     tester_active: bool,
     tester_moves: VecDeque<Instant>,
@@ -696,7 +719,11 @@ impl GHubApp {
             buttons_diagram_side: false,
             buttons_key_cat: 0,
             buttons_gshift_layer: false,
-            profile_name,
+            multi_active_slot: 0,
+            profile_name: profile_name.clone(),
+            profile_menu_open: false,
+            last_seen_active_profile: profile_name,
+            pending_profile_switch: None,
             macro_idx: 0,
             new_macro_name: String::new(),
             step_sync_sig: String::new(),
@@ -724,6 +751,11 @@ impl GHubApp {
             rgb_conflicts_checked: Instant::now(),
             rgb_tab_api: false,
             rgb_api_port_edit,
+            custom_preset_name_edit: String::new(),
+            custom_preset_color_edit: "#FF6600".to_string(),
+            custom_preset_desc_edit: String::new(),
+            custom_preset_effect: SignalEffect::Pulse,
+            seen_presets_rev: 0,
             hotkey_clear_edit,
             hotkey_profile_edit,
             new_profile_name: String::new(),
@@ -781,7 +813,11 @@ impl GHubApp {
             buttons_diagram_side: false,
             buttons_key_cat: 0,
             buttons_gshift_layer: false,
+            multi_active_slot: 0,
             profile_name: DEFAULT_PROFILE.to_string(),
+            profile_menu_open: false,
+            last_seen_active_profile: DEFAULT_PROFILE.to_string(),
+            pending_profile_switch: None,
             macro_idx: 0,
             new_macro_name: String::new(),
             step_sync_sig: String::new(),
@@ -801,6 +837,11 @@ impl GHubApp {
             rgb_conflicts_checked: Instant::now(),
             rgb_tab_api: false,
             rgb_api_port_edit: model::DEFAULT_RGB_API_PORT.to_string(),
+            custom_preset_name_edit: String::new(),
+            custom_preset_color_edit: "#FF6600".to_string(),
+            custom_preset_desc_edit: String::new(),
+            custom_preset_effect: SignalEffect::Pulse,
+            seen_presets_rev: 0,
             hotkey_clear_edit: "Ctrl+Alt+Backspace".to_string(),
             hotkey_profile_edit: String::new(),
             new_profile_name: String::new(),
@@ -827,9 +868,8 @@ impl GHubApp {
 
     /// Persiste la configuration et la transmet au moteur (liaisons + règles).
     fn commit(&mut self) {
-        let active = self.engine.shared.lock().unwrap().active_profile.clone();
-        if self.config.profile(&active).is_some() {
-            self.config.active_profile = active;
+        if self.config.profile(&self.profile_name).is_some() {
+            self.config.active_profile = self.profile_name.clone();
         }
         self.config.normalize();
         self.notice = match model::save_config(&self.config) {
@@ -855,6 +895,7 @@ impl GHubApp {
 
     fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.profile_menu_open = false;
         self.notice = None;
         if tab == Tab::Lighting {
             if !self.demo {
@@ -1105,6 +1146,9 @@ impl GHubApp {
                 }
             }
             "rgb_api_port" => self.rgb_api_port_edit = value,
+            "custom_preset_name" => self.custom_preset_name_edit = value,
+            "custom_preset_color" => self.custom_preset_color_edit = value,
+            "custom_preset_desc" => self.custom_preset_desc_edit = value,
             "hotkey_clear" => self.hotkey_clear_edit = value,
             "hotkey_profile" => self.hotkey_profile_edit = value,
             "profile_title" => {
@@ -1313,12 +1357,12 @@ impl GHubApp {
                 let cid_text = &key["binding_app_path:".len()..];
                 if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
                     let mut changed = false;
-                    if let Some(map) = self.active_buttons_mut() {
-                        if let Some(Binding::LaunchApp { path, .. }) = map.get_mut(&cid) {
-                            if *path != value {
-                                *path = value;
-                                changed = true;
-                            }
+                    if let Some(Binding::LaunchApp { path, .. }) =
+                        self.target_binding_mut(BindingTarget::Direct(cid))
+                    {
+                        if *path != value {
+                            *path = value;
+                            changed = true;
                         }
                     }
                     if changed {
@@ -1330,12 +1374,12 @@ impl GHubApp {
                 let cid_text = &key["binding_app_args:".len()..];
                 if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
                     let mut changed = false;
-                    if let Some(map) = self.active_buttons_mut() {
-                        if let Some(Binding::LaunchApp { args, .. }) = map.get_mut(&cid) {
-                            if *args != value {
-                                *args = value;
-                                changed = true;
-                            }
+                    if let Some(Binding::LaunchApp { args, .. }) =
+                        self.target_binding_mut(BindingTarget::Direct(cid))
+                    {
+                        if *args != value {
+                            *args = value;
+                            changed = true;
                         }
                     }
                     if changed {
@@ -1347,12 +1391,60 @@ impl GHubApp {
                 let cid_text = &key["binding_key:".len()..];
                 if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
                     let mut changed = false;
-                    if let Some(map) = self.active_buttons_mut() {
-                        if let Some(Binding::Key { key: slot, .. }) = map.get_mut(&cid) {
-                            if *slot != value {
-                                *slot = value;
-                                changed = true;
-                            }
+                    if let Some(Binding::Key { key: slot, .. }) =
+                        self.target_binding_mut(BindingTarget::Direct(cid))
+                    {
+                        if *slot != value {
+                            *slot = value;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("multi_key:") => {
+                if let Some((cid, slot)) = parse_multi_input_key(key, "multi_key:") {
+                    let mut changed = false;
+                    if let Some(Binding::Key { key: slot_key, .. }) =
+                        self.target_binding_mut(BindingTarget::MultiSlot(cid, slot))
+                    {
+                        if *slot_key != value {
+                            *slot_key = value;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("multi_app_path:") => {
+                if let Some((cid, slot)) = parse_multi_input_key(key, "multi_app_path:") {
+                    let mut changed = false;
+                    if let Some(Binding::LaunchApp { path, .. }) =
+                        self.target_binding_mut(BindingTarget::MultiSlot(cid, slot))
+                    {
+                        if *path != value {
+                            *path = value;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("multi_app_args:") => {
+                if let Some((cid, slot)) = parse_multi_input_key(key, "multi_app_args:") {
+                    let mut changed = false;
+                    if let Some(Binding::LaunchApp { args, .. }) =
+                        self.target_binding_mut(BindingTarget::MultiSlot(cid, slot))
+                    {
+                        if *args != value {
+                            *args = value;
+                            changed = true;
                         }
                     }
                     if changed {
@@ -1375,6 +1467,9 @@ impl GHubApp {
             "profile_new" => self.create_profile(window, cx),
             "update_repo" => self.save_update_repo(window, cx),
             "rgb_api_port" => self.apply_rgb_api_port(window, cx),
+            "custom_preset_name" | "custom_preset_color" | "custom_preset_desc" => {
+                self.add_custom_preset(window, cx)
+            }
             "hotkey_clear" | "hotkey_profile" => self.apply_hotkeys(cx),
             "rgb_hex" | "rgb_hex2" => {
                 if let Some((_, setting)) = self.rgb_setting.clone() {
@@ -1505,6 +1600,7 @@ impl GHubApp {
                 self.dpi_edit = value;
                 self.set_input_if_changed("dpi", value.to_string(), "ex. 1600", window, cx);
                 if released {
+                    self.save_profile_dpi(value);
                     let device = self.device_idx;
                     self.engine.send(Command::SetDpi { device, dpi: value });
                 }
@@ -1516,6 +1612,7 @@ impl GHubApp {
                 if released {
                     let device = self.device_idx;
                     let mode = self.ss_mode;
+                    self.save_profile_smart_shift(mode, threshold);
                     self.engine.send(Command::SetSmartShift {
                         device,
                         mode,
@@ -1579,6 +1676,40 @@ impl GHubApp {
     // Actions : Capteurs & molette
     // ------------------------------------------------------------------
 
+    fn save_profile_dpi(&mut self, dpi: u16) {
+        let name = self.profile_name.clone();
+        if let Some(profile) = self.config.profile_mut(&name) {
+            if profile.dpi != Some(dpi) {
+                profile.dpi = Some(dpi);
+                self.commit();
+            }
+        }
+    }
+
+    fn save_profile_smart_shift(&mut self, mode: u8, threshold: u8) {
+        let name = self.profile_name.clone();
+        let next = SmartShiftSetting { mode, threshold };
+        if let Some(profile) = self.config.profile_mut(&name) {
+            if profile.smart_shift != Some(next) {
+                profile.smart_shift = Some(next);
+                self.commit();
+            }
+        }
+    }
+
+    pub(super) fn set_smart_shift_mode(&mut self, mode: u8, cx: &mut Context<Self>) {
+        self.ss_mode = mode;
+        let device = self.device_idx;
+        let threshold = self.ss_threshold;
+        self.save_profile_smart_shift(mode, threshold);
+        self.engine.send(Command::SetSmartShift {
+            device,
+            mode,
+            threshold,
+        });
+        cx.notify();
+    }
+
     fn apply_dpi_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = match self.current_dpi_info(cx) {
             Some(dpi) => self.dpi_edit.clamp(dpi.min(), dpi.max()),
@@ -1586,6 +1717,7 @@ impl GHubApp {
         };
         self.dpi_edit = value;
         self.set_input_if_changed("dpi", value.to_string(), "ex. 1600", window, cx);
+        self.save_profile_dpi(value);
         let device = self.device_idx;
         self.engine.send(Command::SetDpi { device, dpi: value });
         cx.notify();
@@ -1595,6 +1727,7 @@ impl GHubApp {
         self.dpi_edit = value;
         self.set_input_if_changed("dpi", value.to_string(), "ex. 1600", window, cx);
         self.set_slider_value(SliderKind::Dpi, value as f32, window, cx);
+        self.save_profile_dpi(value);
         let device = self.device_idx;
         self.engine.send(Command::SetDpi { device, dpi: value });
         cx.notify();
@@ -1606,10 +1739,24 @@ impl GHubApp {
         };
         match self.new_stage.trim().parse::<u16>() {
             Ok(value) if (100..=30_000).contains(&value) => {
-                let entry = self.config.devices.entry(snap.key.clone()).or_default();
-                if !entry.dpi_stages.contains(&value) {
-                    entry.dpi_stages.push(value);
-                    entry.dpi_stages.sort_unstable();
+                let mut stages = self
+                    .config
+                    .effective_dpi_stages(&self.profile_name, &snap.key);
+                if !stages.contains(&value) {
+                    stages.push(value);
+                    stages.sort_unstable();
+                }
+                let is_default = self.profile_name == DEFAULT_PROFILE;
+                let name = self.profile_name.clone();
+                if let Some(profile) = self.config.profile_mut(&name) {
+                    profile.dpi_stages = Some(stages.clone());
+                }
+                if is_default {
+                    self.config
+                        .devices
+                        .entry(snap.key.clone())
+                        .or_default()
+                        .dpi_stages = stages;
                 }
                 self.new_stage.clear();
                 self.set_input_if_changed("new_stage", "", "ex. 1600", window, cx);
@@ -1625,11 +1772,24 @@ impl GHubApp {
 
     fn remove_stage(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(snap) = self.current_snapshot_from_engine() {
-            if let Some(settings) = self.config.devices.get_mut(&snap.key) {
-                if index < settings.dpi_stages.len() {
-                    settings.dpi_stages.remove(index);
-                    self.commit();
+            let mut stages = self
+                .config
+                .effective_dpi_stages(&self.profile_name, &snap.key);
+            if index < stages.len() {
+                stages.remove(index);
+                let is_default = self.profile_name == DEFAULT_PROFILE;
+                let name = self.profile_name.clone();
+                if let Some(profile) = self.config.profile_mut(&name) {
+                    profile.dpi_stages = Some(stages.clone());
                 }
+                if is_default {
+                    self.config
+                        .devices
+                        .entry(snap.key.clone())
+                        .or_default()
+                        .dpi_stages = stages;
+                }
+                self.commit();
             }
         }
         cx.notify();
@@ -1637,22 +1797,38 @@ impl GHubApp {
 
     fn set_dpi_cycle(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if let Some(snap) = self.current_snapshot_from_engine() {
-            let entry = self.config.devices.entry(snap.key.clone()).or_default();
-            if entry.dpi_cycle != enabled {
-                entry.dpi_cycle = enabled;
-                self.commit();
+            let is_default = self.profile_name == DEFAULT_PROFILE;
+            let name = self.profile_name.clone();
+            if let Some(profile) = self.config.profile_mut(&name) {
+                profile.dpi_cycle = Some(enabled);
             }
+            if is_default {
+                self.config
+                    .devices
+                    .entry(snap.key.clone())
+                    .or_default()
+                    .dpi_cycle = enabled;
+            }
+            self.commit();
         }
         cx.notify();
     }
 
     pub(super) fn set_report_rate(&mut self, hz: u32, cx: &mut Context<Self>) {
         if let Some(snap) = self.current_snapshot_from_engine() {
-            let entry = self.config.devices.entry(snap.key.clone()).or_default();
-            if entry.report_rate_hz != Some(hz) {
-                entry.report_rate_hz = Some(hz);
-                self.commit();
+            let is_default = self.profile_name == DEFAULT_PROFILE;
+            let name = self.profile_name.clone();
+            if let Some(profile) = self.config.profile_mut(&name) {
+                profile.report_rate_hz = Some(hz);
             }
+            if is_default {
+                self.config
+                    .devices
+                    .entry(snap.key.clone())
+                    .or_default()
+                    .report_rate_hz = Some(hz);
+            }
+            self.commit();
         }
         let device = self.device_idx;
         self.engine.send(Command::SetReportRate { device, hz });
@@ -1836,15 +2012,13 @@ impl GHubApp {
             }
         }
         // Poll capture de touche en direct (uniquement si demandée).
-        if let Some((cid, rx)) = self.key_capture_rx.take() {
+        if let Some((target, rx)) = self.key_capture_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(key_name)) => {
                     let mut changed = false;
-                    if let Some(map) = self.active_buttons_mut() {
-                        if let Some(Binding::Key { key: slot, .. }) = map.get_mut(&cid) {
-                            *slot = key_name.clone();
-                            changed = true;
-                        }
+                    if let Some(Binding::Key { key: slot, .. }) = self.target_binding_mut(target) {
+                        *slot = key_name.clone();
+                        changed = true;
                     }
                     if changed {
                         self.commit();
@@ -1855,7 +2029,7 @@ impl GHubApp {
                     self.toast(LogLevel::Warn, format!("Capture clavier : {err}"));
                 }
                 Err(TryRecvError::Empty) => {
-                    self.key_capture_rx = Some((cid, rx));
+                    self.key_capture_rx = Some((target, rx));
                 }
                 Err(TryRecvError::Disconnected) => {}
             }
@@ -1864,11 +2038,11 @@ impl GHubApp {
         if let Some((target, rx)) = self.file_pick_rx.take() {
             match rx.try_recv() {
                 Ok(Some(path)) => match target {
-                    FilePickTarget::BindingApp(cid) => {
-                        if let Some(map) = self.active_buttons_mut() {
-                            if let Some(Binding::LaunchApp { path: slot, .. }) = map.get_mut(&cid) {
-                                *slot = path.clone();
-                            }
+                    FilePickTarget::BindingApp(binding_target) => {
+                        if let Some(Binding::LaunchApp { path: slot, .. }) =
+                            self.target_binding_mut(binding_target)
+                        {
+                            *slot = path.clone();
                         }
                         self.commit();
                     }
@@ -1940,23 +2114,59 @@ impl GHubApp {
         })
     }
 
-    fn start_key_capture(&mut self, cid: u16, cx: &mut Context<Self>) {
-        if self.key_capture_rx.is_some() {
+    fn is_selected_gshift_locked(&self, cid: u16) -> bool {
+        self.buttons_gshift_layer
+            && self
+                .config
+                .profile(&self.profile_name)
+                .is_some_and(|p| p.is_gshift_trigger(cid))
+    }
+
+    fn target_binding_mut(&mut self, target: BindingTarget) -> Option<&mut Binding> {
+        if self.is_selected_gshift_locked(target.cid()) {
+            return None;
+        }
+        match target {
+            BindingTarget::Direct(cid) => self.active_buttons_mut()?.get_mut(&cid),
+            BindingTarget::MultiSlot(cid, slot) => {
+                let Binding::MultiAction {
+                    tap,
+                    hold,
+                    double_tap,
+                    ..
+                } = self.active_buttons_mut()?.get_mut(&cid)?
+                else {
+                    return None;
+                };
+                match slot {
+                    0 => Some(tap.as_mut()),
+                    1 => hold.as_deref_mut(),
+                    _ => double_tap.as_deref_mut(),
+                }
+            }
+        }
+    }
+
+    fn start_key_capture(&mut self, target: BindingTarget, cx: &mut Context<Self>) {
+        if self.key_capture_rx.is_some() || self.is_selected_gshift_locked(target.cid()) {
             return;
         }
         let rx = platform::capture_single_key_async();
-        self.key_capture_rx = Some((cid, rx));
+        self.key_capture_rx = Some((target, rx));
         self.toast(LogLevel::Info, "Appuyez sur une touche (expiration dans 8 s)…");
         cx.notify();
     }
 
-    fn browse_binding_app(&mut self, cid: u16, cx: &mut Context<Self>) {
+    fn browse_binding_app(&mut self, target: BindingTarget, cx: &mut Context<Self>) {
+        if self.is_selected_gshift_locked(target.cid()) {
+            return;
+        }
         let rx = platform::pick_file_async(
             "Choisir une application",
             "Exécutables (*.exe)",
             "*.exe",
         );
-        self.file_pick_rx = Some((FilePickTarget::BindingApp(cid), rx));
+        self.file_pick_rx = Some((FilePickTarget::BindingApp(target), rx));
         cx.notify();
     }
 
@@ -2030,13 +2240,16 @@ impl GHubApp {
     }
 
     fn set_multi_slot_kind(&mut self, cid: u16, slot: usize, kind: usize, cx: &mut Context<Self>) {
+        if self.is_selected_gshift_locked(cid) {
+            return;
+        }
+        self.multi_active_slot = slot.min(2);
         let macros: Vec<(String, String)> = self
             .config
             .macros
             .iter()
             .map(|m| (m.id.clone(), m.display_name().to_string()))
             .collect();
-        let new_binding = binding_from_kind(kind, &Binding::Passthrough, &macros);
         let mut changed = false;
         if let Some(map) = self.active_buttons_mut() {
             if let Some(Binding::MultiAction {
@@ -2046,26 +2259,34 @@ impl GHubApp {
                 ..
             }) = map.get_mut(&cid)
             {
-                match slot {
-                    0 => {
-                        *tap = Box::new(new_binding);
-                        changed = true;
-                    }
-                    1 => {
-                        *hold = if matches!(new_binding, Binding::Passthrough) {
-                            None
-                        } else {
-                            Some(Box::new(new_binding))
-                        };
-                        changed = true;
-                    }
-                    _ => {
-                        *double_tap = if matches!(new_binding, Binding::Passthrough) {
-                            None
-                        } else {
-                            Some(Box::new(new_binding))
-                        };
-                        changed = true;
+                let current_slot = match slot {
+                    0 => tap.as_ref(),
+                    1 => hold.as_deref().unwrap_or(&Binding::Passthrough),
+                    _ => double_tap.as_deref().unwrap_or(&Binding::Passthrough),
+                };
+                if binding_kind(current_slot) != kind {
+                    let new_binding = binding_from_kind(kind, current_slot, &macros);
+                    match slot {
+                        0 => {
+                            *tap = Box::new(new_binding);
+                            changed = true;
+                        }
+                        1 => {
+                            *hold = if matches!(new_binding, Binding::Passthrough) {
+                                None
+                            } else {
+                                Some(Box::new(new_binding))
+                            };
+                            changed = true;
+                        }
+                        _ => {
+                            *double_tap = if matches!(new_binding, Binding::Passthrough) {
+                                None
+                            } else {
+                                Some(Box::new(new_binding))
+                            };
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -2076,22 +2297,56 @@ impl GHubApp {
         cx.notify();
     }
 
+    fn assign_pave_g_as_gshift(&mut self, cx: &mut Context<Self>) {
+        let name = self.profile_name.clone();
+        if let Some(profile) = self.config.profile_mut(&name) {
+            profile.buttons.insert(0x00C3, Binding::GShift);
+            profile.gshift_buttons.remove(&0x00C3);
+            self.commit();
+            self.toast(LogLevel::Ok, "Pavé G défini comme déclencheur G-Shift.");
+        }
+        cx.notify();
+    }
+
+    fn open_gshift_secondary_editor(&mut self, trigger_cid: u16, cx: &mut Context<Self>) {
+        self.buttons_gshift_layer = true;
+        if self.buttons_selected == trigger_cid {
+            let next_cid = if trigger_cid == 0x0052 { 0x0056 } else { 0x0052 };
+            self.select_control(next_cid, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn cycle_stage_color(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(snap) = self.current_snapshot_from_engine() {
-            let entry = self.config.devices.entry(snap.key.clone()).or_default();
-            while entry.dpi_stage_colors.len() <= index {
-                let i = entry.dpi_stage_colors.len();
-                entry
-                    .dpi_stage_colors
-                    .push(model::DEFAULT_DPI_STAGE_COLORS[i % model::DEFAULT_DPI_STAGE_COLORS.len()]);
-            }
-            let cur = entry.dpi_stage_colors[index];
+            let stages_len = self
+                .config
+                .effective_dpi_stages(&self.profile_name, &snap.key)
+                .len()
+                .max(index + 1);
+            let mut colors = self
+                .config
+                .effective_dpi_stage_colors(&self.profile_name, &snap.key, stages_len);
+            let cur = colors[index];
             let pos = model::DEFAULT_DPI_STAGE_COLORS
                 .iter()
                 .position(|&c| c == cur)
                 .unwrap_or(0);
-            entry.dpi_stage_colors[index] =
+            colors[index] =
                 model::DEFAULT_DPI_STAGE_COLORS[(pos + 1) % model::DEFAULT_DPI_STAGE_COLORS.len()];
+            let is_default = self.profile_name == DEFAULT_PROFILE;
+            let name = self.profile_name.clone();
+            if let Some(profile) = self.config.profile_mut(&name) {
+                profile.dpi_stage_colors = Some(colors.clone());
+            }
+            if is_default {
+                self.config
+                    .devices
+                    .entry(snap.key.clone())
+                    .or_default()
+                    .dpi_stage_colors = colors;
+            }
             self.commit();
         }
         cx.notify();
@@ -2099,11 +2354,19 @@ impl GHubApp {
 
     fn set_dpi_flash_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if let Some(snap) = self.current_snapshot_from_engine() {
-            let entry = self.config.devices.entry(snap.key.clone()).or_default();
-            if entry.dpi_flash_enabled != enabled {
-                entry.dpi_flash_enabled = enabled;
-                self.commit();
+            let is_default = self.profile_name == DEFAULT_PROFILE;
+            let name = self.profile_name.clone();
+            if let Some(profile) = self.config.profile_mut(&name) {
+                profile.dpi_flash_enabled = Some(enabled);
             }
+            if is_default {
+                self.config
+                    .devices
+                    .entry(snap.key.clone())
+                    .or_default()
+                    .dpi_flash_enabled = enabled;
+            }
+            self.commit();
         }
         cx.notify();
     }
@@ -2237,17 +2500,10 @@ impl GHubApp {
         cx.notify();
     }
 
-    fn select_profile_for_edit(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.profile_name != name {
-            self.profile_name = name;
-            self.profile_rename_key.clear();
-            self.step_sync_sig.clear();
-        }
-        self.runtime.0.ui.borrow_mut().profile_name = Some(self.profile_name.clone());
-        cx.notify();
-    }
-
     fn apply_binding_kind(&mut self, cid: u16, kind: usize, cx: &mut Context<Self>) {
+        if self.is_selected_gshift_locked(cid) {
+            return;
+        }
         let macros: Vec<(String, String)> = self
             .config
             .macros
@@ -2261,6 +2517,8 @@ impl GHubApp {
             .cloned()
             .unwrap_or(Binding::Passthrough);
         let updated = binding_from_kind(kind, &current, &macros);
+        let setting_gshift_trigger =
+            !self.buttons_gshift_layer && matches!(updated, Binding::GShift);
         let mut changed = false;
         if let Some(map) = self.active_buttons_mut() {
             if updated == Binding::Passthrough {
@@ -2270,29 +2528,38 @@ impl GHubApp {
                 changed = true;
             }
         }
+        if setting_gshift_trigger {
+            let name = self.profile_name.clone();
+            if let Some(profile) = self.config.profile_mut(&name) {
+                if profile.gshift_buttons.remove(&cid).is_some() {
+                    changed = true;
+                }
+            }
+        }
         if changed {
             self.commit();
         }
         cx.notify();
     }
 
-    fn set_binding_key(
+    fn set_target_key(
         &mut self,
-        cid: u16,
+        target: BindingTarget,
         key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
-        if let Some(map) = self.active_buttons_mut() {
-            if let Some(Binding::Key { key: slot, .. }) = map.get_mut(&cid) {
-                if *slot != key {
-                    *slot = key.to_string();
-                    changed = true;
-                }
+        if let Some(Binding::Key { key: slot, .. }) = self.target_binding_mut(target) {
+            if *slot != key {
+                *slot = key.to_string();
+                changed = true;
             }
         }
-        let input_key = format!("binding_key:{cid:04x}");
+        let input_key = match target {
+            BindingTarget::Direct(cid) => format!("binding_key:{cid:04x}"),
+            BindingTarget::MultiSlot(cid, slot) => format!("multi_key:{cid:04x}:{slot}"),
+        };
         self.set_input_if_changed(&input_key, key.to_string(), "ex. F13, A, ESPACE", window, cx);
         if changed {
             self.commit();
@@ -2300,37 +2567,45 @@ impl GHubApp {
         cx.notify();
     }
 
-    fn set_binding_app_preset(
+    fn set_target_app_preset(
         &mut self,
-        cid: u16,
+        target: BindingTarget,
         path: &str,
         args: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
-        if let Some(map) = self.active_buttons_mut() {
-            if let Some(Binding::LaunchApp {
-                path: slot_path,
-                args: slot_args,
-            }) = map.get_mut(&cid)
-            {
-                if slot_path != path || slot_args != args {
-                    *slot_path = path.to_string();
-                    *slot_args = args.to_string();
-                    changed = true;
-                }
+        if let Some(Binding::LaunchApp {
+            path: slot_path,
+            args: slot_args,
+        }) = self.target_binding_mut(target)
+        {
+            if slot_path != path || slot_args != args {
+                *slot_path = path.to_string();
+                *slot_args = args.to_string();
+                changed = true;
             }
         }
+        let (path_key, args_key) = match target {
+            BindingTarget::Direct(cid) => (
+                format!("binding_app_path:{cid:04x}"),
+                format!("binding_app_args:{cid:04x}"),
+            ),
+            BindingTarget::MultiSlot(cid, slot) => (
+                format!("multi_app_path:{cid:04x}:{slot}"),
+                format!("multi_app_args:{cid:04x}:{slot}"),
+            ),
+        };
         self.set_input_if_changed(
-            &format!("binding_app_path:{cid:04x}"),
+            &path_key,
             path.to_string(),
             "ex. wt.exe ou C:\\...\\app.exe",
             window,
             cx,
         );
         self.set_input_if_changed(
-            &format!("binding_app_args:{cid:04x}"),
+            &args_key,
             args.to_string(),
             "arguments facultatifs",
             window,
@@ -2418,14 +2693,17 @@ impl GHubApp {
         cx.notify();
     }
 
-    fn set_binding_macro(&mut self, cid: u16, macro_id: String, cx: &mut Context<Self>) {
+    fn set_target_macro(
+        &mut self,
+        target: BindingTarget,
+        macro_id: String,
+        cx: &mut Context<Self>,
+    ) {
         let mut changed = false;
-        if let Some(map) = self.active_buttons_mut() {
-            if let Some(Binding::Macro { macro_id: slot }) = map.get_mut(&cid) {
-                if *slot != macro_id {
-                    *slot = macro_id;
-                    changed = true;
-                }
+        if let Some(Binding::Macro { macro_id: slot }) = self.target_binding_mut(target) {
+            if *slot != macro_id {
+                *slot = macro_id;
+                changed = true;
             }
         }
         if changed {
@@ -2434,27 +2712,31 @@ impl GHubApp {
         cx.notify();
     }
 
-    fn set_binding_modifier(&mut self, cid: u16, which: usize, value: bool, cx: &mut Context<Self>) {
+    fn set_target_modifier(
+        &mut self,
+        target: BindingTarget,
+        which: usize,
+        value: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut changed = false;
-        if let Some(map) = self.active_buttons_mut() {
-            if let Some(Binding::Key {
-                ctrl,
-                alt,
-                shift,
-                win,
-                ..
-            }) = map.get_mut(&cid)
-            {
-                let slot = match which {
-                    0 => ctrl,
-                    1 => alt,
-                    2 => shift,
-                    _ => win,
-                };
-                if *slot != value {
-                    *slot = value;
-                    changed = true;
-                }
+        if let Some(Binding::Key {
+            ctrl,
+            alt,
+            shift,
+            win,
+            ..
+        }) = self.target_binding_mut(target)
+        {
+            let slot = match which {
+                0 => ctrl,
+                1 => alt,
+                2 => shift,
+                _ => win,
+            };
+            if *slot != value {
+                *slot = value;
+                changed = true;
             }
         }
         if changed {
@@ -2579,17 +2861,33 @@ impl GHubApp {
         }
         let device = self.device_idx;
         self.engine.send(Command::ApplyRgb { device, setting });
-        let entry = self.config.devices.entry(snap.key.clone()).or_default();
-        entry.rgb = Some(setting);
+        let is_default = self.profile_name == DEFAULT_PROFILE;
+        let name = self.profile_name.clone();
+        if let Some(profile) = self.config.profile_mut(&name) {
+            profile.rgb = Some(setting);
+        }
+        if is_default {
+            let entry = self.config.devices.entry(snap.key.clone()).or_default();
+            entry.rgb = Some(setting);
+        }
         self.commit();
         cx.notify();
     }
 
     fn release_rgb(&mut self, cx: &mut Context<Self>) {
         if let Some(snap) = self.current_snapshot_from_engine() {
-            if let Some(entry) = self.config.devices.get_mut(&snap.key) {
-                if let Some(rgb) = entry.rgb.as_mut() {
-                    rgb.enabled = false;
+            let is_default = self.profile_name == DEFAULT_PROFILE;
+            let name = self.profile_name.clone();
+            if let Some(profile) = self.config.profile_mut(&name) {
+                let mut setting = profile.rgb.unwrap_or_default();
+                setting.enabled = false;
+                profile.rgb = Some(setting);
+            }
+            if is_default {
+                if let Some(entry) = self.config.devices.get_mut(&snap.key) {
+                    if let Some(rgb) = entry.rgb.as_mut() {
+                        rgb.enabled = false;
+                    }
                 }
             }
         }
@@ -2693,8 +2991,73 @@ impl GHubApp {
     }
 
     fn trigger_test_signal(&mut self, preset: &str, cx: &mut Context<Self>) {
-        if let Some(signal) = model::signal_preset(preset) {
+        if let Some(signal) = self.config.resolve_signal_preset(preset) {
             self.engine.send(Command::SetRgbSignal(signal));
+        }
+        cx.notify();
+    }
+
+    fn set_custom_preset_effect(&mut self, effect: SignalEffect, cx: &mut Context<Self>) {
+        self.custom_preset_effect = effect;
+        cx.notify();
+    }
+
+    fn add_custom_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_name = self.custom_preset_name_edit.trim().to_string();
+        let color = match model::parse_color_name_or_hex(&self.custom_preset_color_edit) {
+            Some(c) => c,
+            None => {
+                self.notice = Some(format!(
+                    "Couleur invalide : « {} » (attendu : #RRGGBB ou nom FR/EN).",
+                    self.custom_preset_color_edit
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let label = raw_name.clone();
+        let preset = model::CustomRgbPreset {
+            name: raw_name,
+            label,
+            description: self.custom_preset_desc_edit.trim().to_string(),
+            color,
+            secondary_color: None,
+            effect: self.custom_preset_effect,
+            speed_ms: 600,
+            brightness: 100,
+            duration_ms: Some(12_000),
+            priority: 65,
+            leds: None,
+        };
+        match self.config.upsert_custom_preset(preset) {
+            Ok(saved) => {
+                self.custom_preset_name_edit.clear();
+                self.custom_preset_desc_edit.clear();
+                self.set_input_if_changed("custom_preset_name", "", "ex. deploy", window, cx);
+                self.set_input_if_changed(
+                    "custom_preset_desc",
+                    "",
+                    "Quand (ex. Déploiement en cours)",
+                    window,
+                    cx,
+                );
+                self.commit();
+                self.toast(
+                    LogLevel::Ok,
+                    format!("Préréglage RGB « {} » enregistré.", saved.name),
+                );
+            }
+            Err(err) => {
+                self.notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_custom_preset(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.config.remove_custom_preset(&name) {
+            self.commit();
+            self.toast(LogLevel::Info, format!("Préréglage RGB « {name} » supprimé."));
         }
         cx.notify();
     }
@@ -2917,6 +3280,30 @@ impl GHubApp {
     // Actions : Profils & applications
     // ------------------------------------------------------------------
 
+    fn switch_active_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.config.profile(&name).is_none() {
+            return;
+        }
+        self.profile_menu_open = false;
+        self.profile_name = name.clone();
+        self.config.active_profile = name.clone();
+        self.last_seen_active_profile = name.clone();
+        self.pending_profile_switch = Some(name.clone());
+        self.profile_rename_key.clear();
+        self.profile_edit_key.clear();
+        self.dpi_edit_key.clear();
+        self.ss_edit_key.clear();
+        self.rgb_setting = None;
+        self.step_sync_sig.clear();
+        self.multi_active_slot = 0;
+        self.profile_ss_gen += 1;
+        self.runtime.0.ui.borrow_mut().profile_name = Some(name.clone());
+        self.commit();
+        let device = self.device_idx;
+        self.engine.send(Command::ApplyProfile { device, name });
+        cx.notify();
+    }
+
     fn create_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_profile_name.trim().to_string();
         if name.is_empty() {
@@ -2925,15 +3312,23 @@ impl GHubApp {
             let mut profile = Profile::default_profile();
             profile.name = name;
             let created = self.config.add_profile(profile);
-            self.profile_name = created;
-            self.profile_rename_key.clear();
-            self.profile_edit_key.clear();
-            self.profile_ss_gen += 1;
             self.new_profile_name.clear();
             self.set_input_if_changed("profile_new", "", "nom du nouveau profil", window, cx);
-            self.commit();
+            self.switch_active_profile(created, cx);
+            return;
         }
         cx.notify();
+    }
+
+    fn duplicate_selected_profile(&mut self, cx: &mut Context<Self>) {
+        let Some(mut copy) = self.config.profile(&self.profile_name).cloned() else {
+            return;
+        };
+        copy.name = format!("{} (copie)", copy.name);
+        copy.app = None;
+        copy.window_title = None;
+        let created = self.config.add_profile(copy);
+        self.switch_active_profile(created, cx);
     }
 
     fn rename_selected_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2942,9 +3337,13 @@ impl GHubApp {
         let actual = self.config.rename_profile(&old, &candidate);
         if actual != old {
             self.profile_name = actual.clone();
+            self.last_seen_active_profile = actual.clone();
+            self.pending_profile_switch = Some(actual.clone());
             self.profile_rename_key = actual.clone();
             self.profile_rename = actual.clone();
+            self.profile_edit_key.clear();
             self.set_input_if_changed("profile_rename", actual, "nom du profil", window, cx);
+            self.runtime.0.ui.borrow_mut().profile_name = Some(self.profile_name.clone());
             self.commit();
         } else {
             self.notice = Some(format!(
@@ -2957,12 +3356,19 @@ impl GHubApp {
     fn remove_selected_profile(&mut self, cx: &mut Context<Self>) {
         let name = self.profile_name.clone();
         if self.config.remove_profile(&name) {
-            if self.profile_name == name {
-                self.profile_name = DEFAULT_PROFILE.to_string();
-            }
-            self.profile_rename_key.clear();
-            self.profile_edit_key.clear();
-            self.profile_ss_gen += 1;
+            self.switch_active_profile(DEFAULT_PROFILE.to_string(), cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    fn reset_profile_dpi_stages(&mut self, cx: &mut Context<Self>) {
+        let name = self.profile_name.clone();
+        if let Some(profile) = self.config.profile_mut(&name) {
+            profile.dpi_stages = None;
+            profile.dpi_stage_colors = None;
+            profile.dpi_cycle = None;
+            profile.dpi_flash_enabled = None;
             self.commit();
         }
         cx.notify();
@@ -3130,9 +3536,9 @@ impl GHubApp {
                     .id(("nav-item", index))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .h(px(30.))
-                    .px(px(9.))
+                    .px(px(6.))
                     .rounded(pal.control_radius)
                     .border_1()
                     .border_color(if selected {
@@ -3294,6 +3700,67 @@ impl GHubApp {
             }
         }
 
+        let profile_switcher = {
+            let open = self.profile_menu_open;
+            let is_custom = self.profile_name != DEFAULT_PROFILE;
+            let label = ellipsize(&self.profile_name, 12);
+            div()
+                .id("top-profile-switcher")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(5.))
+                .h(px(26.))
+                .max_w(px(126.))
+                .px(px(8.))
+                .rounded(pal.control_radius)
+                .border_1()
+                .border_color(if open || is_custom {
+                    theme::accent().opacity(0.6)
+                } else {
+                    pal.border
+                })
+                .bg(if open {
+                    theme::accent_tint()
+                } else {
+                    pal.control
+                })
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if open {
+                        theme::accent_tint_hover()
+                    } else {
+                        pal.control_hover
+                    })
+                })
+                .child(
+                    icon("app-window")
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(theme::accent()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(label),
+                )
+                .child(
+                    icon("chevron-down")
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(pal.text_muted),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.profile_menu_open = !this.profile_menu_open;
+                    cx.notify();
+                }))
+        };
+
         h_flex()
             .h(px(theme::HEADER_H))
             .flex_shrink_0()
@@ -3308,6 +3775,7 @@ impl GHubApp {
             .child(div().w(px(2.)))
             .child(nav)
             .child(div().flex_1().min_w_0())
+            .child(profile_switcher)
             .child(device_area)
             .child(
                 control_button("top-refresh")
@@ -3583,6 +4051,27 @@ impl GHubApp {
 impl Render for GHubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shared = self.engine.snapshot_shared();
+        if shared.custom_presets_rev != self.seen_presets_rev {
+            self.seen_presets_rev = shared.custom_presets_rev;
+            self.config.rgb_custom_presets = shared.custom_presets.clone();
+        }
+        if let Some(pending) = &self.pending_profile_switch {
+            if shared.active_profile == *pending {
+                self.pending_profile_switch = None;
+                self.last_seen_active_profile = shared.active_profile.clone();
+            }
+        } else if shared.active_profile != self.last_seen_active_profile {
+            self.last_seen_active_profile = shared.active_profile.clone();
+            if self.config.profile(&shared.active_profile).is_some() {
+                self.profile_name = shared.active_profile.clone();
+                self.profile_rename_key.clear();
+                self.profile_edit_key.clear();
+                self.dpi_edit_key.clear();
+                self.ss_edit_key.clear();
+                self.rgb_setting = None;
+                self.multi_active_slot = 0;
+            }
+        }
         if self.device_idx >= shared.snapshots.len() {
             self.device_idx = shared.snapshots.len().saturating_sub(1);
         }
@@ -3608,29 +4097,201 @@ impl Render for GHubApp {
             Tab::Updates => self.updates_view(window, cx).into_any_element(),
         };
 
-        v_flex()
+        div()
+            .relative()
             .size_full()
-            .bg(pal.page)
-            .text_color(pal.text_primary)
-            .child(self.top_bar(&shared, cx))
-            .when(self.notice.is_some(), |this| this.child(self.notice_bar(cx)))
+            .child(
+                v_flex()
+                    .size_full()
+                    .bg(pal.page)
+                    .text_color(pal.text_primary)
+                    .child(self.top_bar(&shared, cx))
+                    .when(self.notice.is_some(), |this| this.child(self.notice_bar(cx)))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .px(px(theme::SCREEN_PAD * 16.))
+                                    .pt(px(10.))
+                                    .pb(px(10.))
+                                    .child(content),
+                            ),
+                    )
+                    .child(self.status_bar(&shared, cx)),
+            )
+            .when(self.profile_menu_open, |this| {
+                this.child(self.profile_menu_overlay(&shared, pal, cx))
+            })
+    }
+}
+
+impl GHubApp {
+    #[inline(never)]
+    fn profile_menu_overlay(
+        &self,
+        _shared: &SharedState,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut menu = v_flex()
+            .id("profile-menu-card")
+            .occlude()
+            .absolute()
+            .top(px(theme::HEADER_H - 2.))
+            .right(px(172.))
+            .w(px(236.))
+            .p(px(6.))
+            .gap(px(3.))
+            .rounded(pal.card_radius)
+            .border_1()
+            .border_color(theme::accent().opacity(0.45))
+            .bg(pal.panel)
+            .shadow_lg()
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_h_0()
                     .w_full()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_muted)
+                            .child("PROFIL ACTIF"),
+                    )
+                    .child(badge(
+                        cx,
+                        format!("{}", self.config.profiles.len()),
+                        Tone::Info,
+                    )),
+            );
+
+        for (index, profile) in self.config.profiles.iter().enumerate() {
+            let selected = profile.name == self.profile_name;
+            let name_owned = profile.name.clone();
+            let mut meta = Vec::new();
+            if let Some(dpi) = profile.dpi {
+                meta.push(format!("{dpi} DPI"));
+            }
+            if let Some(app) = profile.app_pattern() {
+                meta.push(app.to_string());
+            } else if profile.is_default() {
+                meta.push("défaut".to_string());
+            }
+            let meta_str = meta.join(" · ");
+            menu = menu.child(
+                h_flex()
+                    .id(("top-profile-opt", index))
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(pal.control_radius)
+                    .when(selected, |this| this.bg(theme::accent_tint()))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(if selected {
+                            theme::accent_tint_hover()
+                        } else {
+                            pal.control_hover
+                        })
+                    })
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(selected, |this| {
+                                this.child(icon("check").size(px(13.)).text_color(theme::accent()))
+                            }),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
-                            .px(px(theme::SCREEN_PAD * 16.))
-                            .pt(px(10.))
-                            .pb(px(10.))
-                            .child(content),
-                    ),
-            )
-            .child(self.status_bar(&shared, cx))
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_body()
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(pal.text_primary)
+                                    .child(profile.name.clone()),
+                            )
+                            .when(!meta_str.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_caption()
+                                        .text_color(pal.text_muted)
+                                        .child(meta_str),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_active_profile(name_owned.clone(), cx);
+                    })),
+            );
+        }
+
+        menu = menu
+            .child(div().w_full().h(px(1.)).bg(pal.border).my(px(2.)))
+            .child(
+                h_flex()
+                    .id("top-profile-manage")
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(pal.control_radius)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.control_hover))
+                    .child(
+                        icon("plus")
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(theme::accent()),
+                    )
+                    .child(
+                        div()
+                            .text_body()
+                            .text_color(pal.text_primary)
+                            .child("Gérer les profils…"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.profile_menu_open = false;
+                        this.select_tab(Tab::Profiles, cx);
+                    })),
+            );
+
+        div()
+            .id("profile-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.profile_menu_open = false;
+                cx.notify();
+            }))
+            .child(menu)
     }
 }
 
@@ -3655,7 +4316,7 @@ pub(super) fn device_short_name(snapshot: &DeviceSnapshot) -> String {
     } else {
         snapshot.name.as_str()
     };
-    ellipsize(name, 16)
+    ellipsize(name, 12)
 }
 
 /// Tronque un texte trop long pour un emplacement étroit.
@@ -3688,7 +4349,7 @@ fn sync_global_hotkeys(config: &Config) {
     crate::tray::set_hotkeys(clear, next);
 }
 
-pub(super) const BINDING_KINDS: [&str; 10] = [
+pub(super) const BINDING_KINDS: [&str; 11] = [
     "Défaut (natif)",
     "Désactivé",
     "Touche / raccourci",
@@ -3699,15 +4360,17 @@ pub(super) const BINDING_KINDS: [&str; 10] = [
     "Palier DPI suivant",
     "Basculer SmartShift",
     "Profil suivant",
+    "Basculer micro",
 ];
 
-pub(super) const LEAF_BINDING_KINDS: [(usize, &str); 6] = [
+pub(super) const LEAF_BINDING_KINDS: [(usize, &str); 7] = [
     (0, "Aucune / natif"),
     (2, "Touche"),
     (3, "Macro"),
     (4, "App"),
     (7, "DPI+"),
     (9, "Profil+"),
+    (10, "Micro"),
 ];
 
 pub(super) fn binding_kind(binding: &Binding) -> usize {
@@ -3722,6 +4385,7 @@ pub(super) fn binding_kind(binding: &Binding) -> usize {
         Binding::DpiCycle => 7,
         Binding::SmartShiftToggle => 8,
         Binding::ProfileNext => 9,
+        Binding::MicMuteToggle => 10,
     }
 }
 
@@ -3761,23 +4425,21 @@ pub(super) fn binding_from_kind(
             Binding::MultiAction { .. } => current.clone(),
             _ => Binding::MultiAction {
                 tap: Box::new(Binding::Key {
-                    key: "MEDIAPLAY".to_string(),
+                    key: "F13".to_string(),
                     ctrl: false,
                     alt: false,
                     shift: false,
                     win: false,
                 }),
-                hold: Some(Box::new(Binding::LaunchApp {
-                    path: "wt.exe".to_string(),
-                    args: String::new(),
-                })),
+                hold: None,
                 double_tap: None,
                 hold_ms: 350,
             },
         },
         7 => Binding::DpiCycle,
         8 => Binding::SmartShiftToggle,
-        _ => Binding::ProfileNext,
+        9 => Binding::ProfileNext,
+        _ => Binding::MicMuteToggle,
     }
 }
 
@@ -3956,4 +4618,12 @@ fn parse_step_key(key: &str, prefix: &str) -> Option<(String, usize)> {
     let rest = key.strip_prefix(prefix)?;
     let (macro_id, index) = rest.rsplit_once(':')?;
     Some((macro_id.to_string(), index.parse::<usize>().ok()?))
+}
+
+fn parse_multi_input_key(key: &str, prefix: &str) -> Option<(u16, usize)> {
+    let rest = key.strip_prefix(prefix)?;
+    let (cid_text, slot_text) = rest.split_once(':')?;
+    let cid = u16::from_str_radix(cid_text, 16).ok()?;
+    let slot = slot_text.parse::<usize>().ok()?;
+    (slot <= 2).then_some((cid, slot))
 }

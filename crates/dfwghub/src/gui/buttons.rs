@@ -32,7 +32,7 @@ use super::widgets::{
     MONO, Tone, badge, callout, chip, control_button, control_input, divider, icon, muted, panel,
     toggle,
 };
-use super::{BINDING_KINDS, GHubApp, STEP_KINDS, binding_kind, step_kind};
+use super::{BINDING_KINDS, BindingTarget, GHubApp, STEP_KINDS, binding_kind, step_kind};
 use crate::engine::SharedState;
 use crate::model::{
     self, Binding, DEFAULT_PROFILE, MacroMouseButton, MacroPlayMode, MacroStep, Profile,
@@ -268,17 +268,21 @@ fn slot_card(
         .cloned()
         .unwrap_or(Binding::Passthrough);
     let summary = if remappable {
-        match &binding {
-            Binding::Passthrough => {
-                if gshift_layer {
-                    "Hérite couche 1".to_string()
-                } else {
-                    "Action native".to_string()
+        if gshift_layer && profile.is_gshift_trigger(cid) {
+            "Déclencheur G-Shift".to_string()
+        } else {
+            match &binding {
+                Binding::Passthrough => {
+                    if gshift_layer {
+                        "Hérite primaire".to_string()
+                    } else {
+                        "Action native".to_string()
+                    }
                 }
+                Binding::Macro { macro_id } if macro_id.is_empty() => "Macro (aucune)".to_string(),
+                Binding::Macro { macro_id } => format!("Macro : {macro_id}"),
+                other => model::binding_label(other),
             }
-            Binding::Macro { macro_id } if macro_id.is_empty() => "Macro (aucune)".to_string(),
-            Binding::Macro { macro_id } => format!("Macro : {macro_id}"),
-            other => model::binding_label(other),
         }
     } else {
         "Firmware uniquement".to_string()
@@ -425,12 +429,6 @@ impl GHubApp {
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
         }
-        let profile_names: Vec<String> = self
-            .config
-            .profiles
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
         let current_profile = self
             .config
             .profile(&self.profile_name)
@@ -505,7 +503,7 @@ impl GHubApp {
             .child(section_tabs);
 
         // ---------- Bandeau commun : remappings + profil édité ----------
-        let common = self.buttons_common_panel(shared, &profile_names, pal, cx);
+        let common = self.buttons_common_panel(shared, pal, cx);
 
         // ---------- Contenu du sous-onglet ----------
         let section: AnyElement = if self.buttons_section == 0 {
@@ -537,7 +535,6 @@ impl GHubApp {
     fn buttons_common_panel(
         &mut self,
         shared: &SharedState,
-        profile_names: &[String],
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -568,41 +565,9 @@ impl GHubApp {
                     .text_color(pal.text_primary)
                     .child("Remappings"),
             )
-            .child(div().w(px(1.)).h(px(18.)).bg(pal.border).mx(px(2.)))
-            .child(
-                div()
-                    .text_body()
-                    .text_color(pal.text_muted)
-                    .child("Profil :"),
-            );
-        for (index, name) in profile_names.iter().enumerate() {
-            let selected = *name == self.profile_name;
-            let name_owned = name.clone();
-            toolbar = toolbar.child(
-                chip(("buttons-profile", index), name.clone(), selected, pal).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.select_profile_for_edit(name_owned.clone(), cx)
-                    }),
-                ),
-            );
-        }
-        if shared.active_profile == self.profile_name {
-            toolbar = toolbar.child(badge(cx, "ACTIF", Tone::Success));
-        } else {
-            let profile_for_apply = self.profile_name.clone();
-            toolbar = toolbar.child(
-                control_button("buttons-make-active")
-                    .outline()
-                    .label("Rendre actif")
-                    .tooltip("Change le profil actif et applique ses réglages matériels")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_profile(profile_for_apply.clone(), cx)
-                    })),
-            );
-        }
-        // Couche Normal | G-Shift
-        toolbar = toolbar.child(div().w(px(1.)).h(px(18.)).bg(pal.border).mx(px(2.)));
-        for (is_gshift, label) in [(false, "Normal"), (true, "G-Shift")] {
+            .child(div().w(px(1.)).h(px(18.)).bg(pal.border).mx(px(2.)));
+        // Couche Primaire | G-Shift
+        for (is_gshift, label) in [(false, "Primaire"), (true, "G-Shift")] {
             let sel = self.buttons_gshift_layer == is_gshift;
             toolbar = toolbar.child(
                 chip(("buttons-layer", is_gshift as usize), label, sel, pal)
@@ -714,11 +679,15 @@ impl GHubApp {
                 let cid = slot.cid;
                 let is_selected = cid == self.buttons_selected;
                 let remappable = slot_is_remappable(cid, remap_active);
+                let is_trigger = profile.is_gshift_trigger(cid);
                 let is_remapped = !matches!(
                     self.active_buttons_map(profile).get(&cid),
                     None | Some(Binding::Passthrough)
                 );
-                let (dot_size, dot_color) = if is_remapped {
+                let warn_color = super::widgets::tone_colors(cx, Tone::Warning).0;
+                let (dot_size, dot_color) = if self.buttons_gshift_layer && is_trigger {
+                    (6., warn_color)
+                } else if is_remapped {
                     (7., theme::accent())
                 } else if remappable {
                     (6., theme::accent().opacity(0.45))
@@ -769,6 +738,20 @@ impl GHubApp {
                                 })
                                 .child(slot.name),
                         )
+                        .when(is_trigger, |this| {
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(theme::accent_tint())
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::accent())
+                                    .child("G"),
+                            )
+                        })
                         .when(is_selected, |this| {
                             this.child(
                                 icon("chevron-right")
@@ -961,15 +944,10 @@ impl GHubApp {
         }
 
         // ---------- Colonne droite : action du bouton sélectionné ----------
-        let current = self
-            .active_buttons_map(profile)
-            .get(&selected.cid)
-            .cloned()
-            .unwrap_or(Binding::Passthrough);
         let detail_panel = self.buttons_detail_panel(
             shared,
             selected,
-            &current,
+            profile,
             reported.contains(&selected.cid),
             macro_choices,
             pal,
@@ -1120,7 +1098,7 @@ impl GHubApp {
         &mut self,
         shared: &SharedState,
         slot: ControlSlot,
-        current: &Binding,
+        profile: &Profile,
         reported: bool,
         macro_choices: &[(String, String)],
         pal: Palette,
@@ -1130,6 +1108,27 @@ impl GHubApp {
         let cid = slot.cid;
         let remap_active = shared.remap_active;
         let remappable = slot_is_remappable(cid, remap_active);
+        let primary = profile
+            .buttons
+            .get(&cid)
+            .cloned()
+            .unwrap_or(Binding::Passthrough);
+        let secondary = profile
+            .gshift_buttons
+            .get(&cid)
+            .cloned()
+            .unwrap_or(Binding::Passthrough);
+        let is_trigger = profile.is_gshift_trigger(cid);
+        let trigger_names: Vec<&'static str> = profile
+            .gshift_trigger_cids()
+            .into_iter()
+            .filter_map(|tcid| CONTROL_SLOTS.iter().find(|s| s.cid == tcid).map(|s| s.name))
+            .collect();
+        let current = if self.buttons_gshift_layer {
+            secondary.clone()
+        } else {
+            primary.clone()
+        };
         let mut body = v_flex().w_full().min_w_0().gap_2();
 
         // Nom, identifiant HID++ et badges d'état.
@@ -1147,8 +1146,8 @@ impl GHubApp {
         if remappable && !self.config.routing_enabled {
             badges = badges.child(badge(cx, "REMAP EN PAUSE", Tone::Warning));
         }
-        if self.buttons_gshift_layer {
-            badges = badges.child(badge(cx, "COUCHE G-SHIFT", Tone::Accent));
+        if is_trigger {
+            badges = badges.child(badge(cx, "DÉCLENCHEUR G-SHIFT", Tone::Accent));
         }
         body = body.child(
             h_flex()
@@ -1174,27 +1173,133 @@ impl GHubApp {
         );
         body = body.child(badges);
 
-        // Action actuelle.
-        let current_label = if remappable {
-            model::binding_label(current)
-        } else {
-            format!("{} (firmware)", slot.native)
-        };
-        body = body.child(divider(pal));
-        body = body.child(
-            v_flex()
+        if remappable {
+            let warn_color = super::widgets::tone_colors(cx, Tone::Warning).0;
+            // Sélecteur côte à côte : Action primaire | Secondaire (G-Shift)
+            let primary_summary = if matches!(primary, Binding::Passthrough) {
+                "Action native".to_string()
+            } else {
+                model::binding_label(&primary)
+            };
+            let secondary_summary = if is_trigger {
+                "Verrouillé (déclencheur)".to_string()
+            } else if matches!(secondary, Binding::Passthrough) {
+                "Hérite du primaire".to_string()
+            } else {
+                model::binding_label(&secondary)
+            };
+            let layer_cards = h_flex()
                 .w_full()
-                .gap(px(2.))
-                .child(muted("Action actuelle", pal))
+                .items_stretch()
+                .gap(px(6.))
                 .child(
                     div()
-                        .text_subheading()
-                        .text_color(pal.text_primary)
-                        .child(current_label),
-                ),
-        );
+                        .id(("layer-card-primary", cid as usize))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .p(px(8.))
+                        .rounded(pal.control_radius)
+                        .border_1()
+                        .border_color(if !self.buttons_gshift_layer {
+                            theme::accent()
+                        } else {
+                            pal.border
+                        })
+                        .bg(if !self.buttons_gshift_layer {
+                            theme::accent_tint()
+                        } else {
+                            theme::surface_inset()
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme::accent_tint_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.buttons_gshift_layer = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if !self.buttons_gshift_layer {
+                                    theme::accent()
+                                } else {
+                                    pal.text_muted
+                                })
+                                .child("ACTION PRIMAIRE"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_body()
+                                .text_color(pal.text_primary)
+                                .child(primary_summary),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("layer-card-gshift", cid as usize))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .p(px(8.))
+                        .rounded(pal.control_radius)
+                        .border_1()
+                        .border_color(if self.buttons_gshift_layer {
+                            theme::accent()
+                        } else {
+                            pal.border
+                        })
+                        .bg(if self.buttons_gshift_layer {
+                            theme::accent_tint()
+                        } else {
+                            theme::surface_inset()
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme::accent_tint_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.buttons_gshift_layer = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if self.buttons_gshift_layer {
+                                            theme::accent()
+                                        } else {
+                                            pal.text_muted
+                                        })
+                                        .child("SECONDAIRE (G-SHIFT)"),
+                                )
+                                .when(is_trigger, |this| {
+                                    this.child(icon("lock").size(px(10.)).text_color(warn_color))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_body()
+                                .text_color(if is_trigger {
+                                    warn_color
+                                } else {
+                                    pal.text_primary
+                                })
+                                .child(secondary_summary),
+                        ),
+                );
+            body = body.child(divider(pal)).child(layer_cards);
 
-        if remappable {
             if self.config.routing_enabled && !remap_active {
                 let message = match &shared.remap_error {
                     Some(err) => format!(
@@ -1204,412 +1309,138 @@ impl GHubApp {
                 };
                 body = body.child(callout(cx, Tone::Warning, message));
             }
-            let kind = binding_kind(current);
-            let mut kinds_row = h_flex().w_full().flex_wrap().items_center().gap_2();
-            for (index, label) in BINDING_KINDS.iter().enumerate() {
-                if self.buttons_gshift_layer && index == 5 {
-                    continue;
-                }
-                let selected = index == kind;
-                kinds_row = kinds_row.child(
-                    chip(
-                        format!("binding-kind-{cid:04x}-{index}"),
-                        *label,
-                        selected,
-                        pal,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_binding_kind(cid, index, cx)
-                    })),
-                );
-            }
-            body = body.child(
-                v_flex()
-                    .w_full()
-                    .gap(px(6.))
-                    .child(muted("Choisir une action", pal))
-                    .child(kinds_row),
-            );
 
-            match current {
-                Binding::Passthrough => {
-                    body = body.child(muted(
-                        if remap_active {
-                            "Le bouton garde son action native : DFWGHub intercepte l'appui et réémet lui-même le clic ou le geste d'origine (clics gauche/droit, palettes X1/X2, clic molette, inclinaisons, DPI Shift du pavé G, profil suivant du G9, paliers DPI des G7/G8)."
-                        } else {
-                            "Le bouton garde son action native."
-                        },
-                        pal,
-                    ));
-                }
-                Binding::Disabled => {
-                    body = body.child(muted(
-                        "Le clic est avalé : le bouton ne fait plus rien.",
-                        pal,
-                    ));
-                }
-                Binding::DpiCycle => {
-                    body = body.child(muted(
-                        "Chaque appui passe au palier DPI suivant du périphérique.",
-                        pal,
-                    ));
-                }
-                Binding::SmartShiftToggle => {
-                    body = body.child(muted(
-                        "Chaque appui bascule entre roue libre et roue crantée (si le matériel accepte l'écriture ; sinon l'action est consignée en erreur dans le journal).",
-                        pal,
-                    ));
-                }
-                Binding::ProfileNext => {
-                    body = body.child(muted(
-                        "Chaque appui active le profil suivant de la liste.",
-                        pal,
-                    ));
-                }
-                Binding::Key {
-                    key,
-                    ctrl,
-                    alt,
-                    shift,
-                    win,
-                } => {
-                    let input_key = format!("binding_key:{cid:04x}");
-                    self.set_input_if_changed(
-                        &input_key,
-                        key.clone(),
-                        "ex. F13, A, ESPACE",
-                        window,
+            if self.buttons_gshift_layer && is_trigger {
+                body = body
+                    .child(callout(
                         cx,
-                    );
-                    let key_input =
-                        self.input(&input_key, key.clone(), "ex. F13, A, ESPACE", window, cx);
-                    let capturing = self
-                        .key_capture_rx
-                        .as_ref()
-                        .is_some_and(|(cap_cid, _)| *cap_cid == cid);
-                    body = body.child(
+                        Tone::Info,
+                        "Ce bouton est le déclencheur G-Shift : son remap secondaire est bloqué pour éviter tout conflit pendant qu'il est maintenu. Repassez sur « Action primaire » pour le modifier ou choisissez un autre bouton à configurer en G-Shift.",
+                    ))
+                    .child(
                         h_flex()
                             .w_full()
                             .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_body()
-                                    .text_color(pal.text_muted)
-                                    .child("Touche :"),
-                            )
-                            .child(div().w(px(130.)).child(control_input(&key_input)))
-                            .child(
-                                control_button(format!("binding-capture-{cid:04x}"))
+                                control_button("gshift-go-primary")
                                     .outline()
-                                    .label(if capturing {
-                                        "Appuyez…"
-                                    } else {
-                                        "Capturer…"
-                                    })
-                                    .disabled(capturing)
+                                    .label("Action primaire")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.buttons_gshift_layer = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                control_button("gshift-go-other")
+                                    .outline()
+                                    .label("Configurer un autre bouton →")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_key_capture(cid, cx);
+                                        this.open_gshift_secondary_editor(cid, cx);
                                     })),
                             ),
                     );
-                    let mut mods = h_flex().w_full().flex_wrap().items_center().gap_3();
-                    for (which, label, checked) in [
-                        (0usize, "Ctrl", *ctrl),
-                        (1, "Alt", *alt),
-                        (2, "Maj", *shift),
-                        (3, "Win", *win),
-                    ] {
-                        mods = mods.child(
-                            toggle(format!("binding-mod-{cid:04x}-{which}"), checked)
-                                .label(label)
-                                .accessibility_label(format!(
-                                    "Modificateur {label} pour le contrôle {cid:04X}"
-                                ))
-                                .on_click(Self::on_switch(cx, move |this, value, _window, cx| {
-                                    this.set_binding_modifier(cid, which, value, cx)
-                                })),
-                        );
-                    }
-                    body = body.child(mods);
-                    if model::key_to_vk(key).is_none() {
-                        body = body.child(
-                            div()
-                                .text_body()
-                                .text_color(pal.text_danger)
-                                .child(format!(
-                                    "Touche inconnue : « {key} ». Choisissez dans la liste ci-dessous ou saisissez F13, A, ESPACE, MEDIAPLAY, LWIN."
-                                )),
-                        );
-                    }
-                    // Sélecteur direct par catégories : choix en 1 clic.
-                    let cat_idx = self.buttons_key_cat.min(model::KEY_CATEGORIES.len() - 1);
-                    let mut cat_row = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
-                    for (idx, cat) in model::KEY_CATEGORIES.iter().enumerate() {
-                        cat_row = cat_row.child(
-                            chip(
-                                format!("key-cat-{cid:04x}-{idx}"),
-                                cat.name,
-                                idx == cat_idx,
-                                pal,
-                            )
-                            .h(px(22.))
-                            .px(px(7.))
-                            .text_size(px(11.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.buttons_key_cat = idx;
-                                cx.notify();
-                            })),
-                        );
-                    }
-                    let current_vk = model::key_to_vk(key);
-                    let mut keys_grid = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
-                    for (k_idx, opt) in model::KEY_CATEGORIES[cat_idx].keys.iter().enumerate() {
-                        let opt_vk = model::key_to_vk(opt.vk_name);
-                        let is_selected = current_vk.is_some() && current_vk == opt_vk;
-                        let vk_name = opt.vk_name;
-                        keys_grid = keys_grid.child(
-                            chip(
-                                format!("key-opt-{cid:04x}-{cat_idx}-{k_idx}"),
-                                opt.label,
-                                is_selected,
-                                pal,
-                            )
-                            .h(px(22.))
-                            .px(px(7.))
-                            .text_size(px(11.))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_binding_key(cid, vk_name, window, cx);
-                            })),
-                        );
-                    }
-                    body = body.child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(6.))
-                            .p(px(8.))
-                            .rounded(pal.control_radius)
-                            .border_1()
-                            .border_color(pal.border)
-                            .bg(theme::surface_inset())
-                            .child(cat_row)
-                            .child(divider(pal))
-                            .child(keys_grid),
-                    );
-                }
-                Binding::LaunchApp { path, args } => {
-                    let path_key = format!("binding_app_path:{cid:04x}");
-                    let args_key = format!("binding_app_args:{cid:04x}");
-                    self.set_input_if_changed(
-                        &path_key,
-                        path.clone(),
-                        "ex. wt.exe ou C:\\...\\app.exe",
-                        window,
-                        cx,
-                    );
-                    self.set_input_if_changed(
-                        &args_key,
-                        args.clone(),
-                        "arguments facultatifs",
-                        window,
-                        cx,
-                    );
-                    let path_input = self.input(
-                        &path_key,
-                        path.clone(),
-                        "ex. wt.exe ou C:\\...\\app.exe",
-                        window,
-                        cx,
-                    );
-                    let args_input = self.input(
-                        &args_key,
-                        args.clone(),
-                        "arguments facultatifs",
-                        window,
-                        cx,
-                    );
-                    let mut quick = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
-                    for (idx, (label, exe, default_args)) in [
-                        ("Terminal", "wt.exe", ""),
-                        ("Calculatrice", "calc.exe", ""),
-                        ("Explorateur", "explorer.exe", ""),
-                        ("Bloc-notes", "notepad.exe", ""),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let exe = *exe;
-                        let default_args = *default_args;
-                        quick = quick.child(
-                            chip(
-                                format!("app-preset-{cid:04x}-{idx}"),
-                                *label,
-                                path.eq_ignore_ascii_case(exe),
-                                pal,
-                            )
-                            .h(px(22.))
-                            .px(px(7.))
-                            .text_size(px(11.))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_binding_app_preset(cid, exe, default_args, window, cx);
-                            })),
-                        );
-                    }
-                    body = body.child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(6.))
+            } else {
+                if self.buttons_gshift_layer {
+                    if trigger_names.is_empty() {
+                        body = body
+                            .child(callout(
+                                cx,
+                                Tone::Warning,
+                                "Aucun déclencheur G-Shift défini dans ce profil : assignez « G-Shift » à un bouton (ex. Pavé G) pour pouvoir activer cette couche.",
+                            ))
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(muted("Exécutable", pal))
-                                    .child(div().flex_1().min_w(px(110.)).child(control_input(&path_input)))
-                                    .child(
-                                        control_button(format!("binding-browse-{cid:04x}"))
-                                            .outline()
-                                            .label("Parcourir…")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.browse_binding_app(cid, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(muted("Arguments", pal))
-                                    .child(div().flex_1().min_w(px(140.)).child(control_input(&args_input))),
-                            )
-                            .child(quick)
-                            .child(muted(
-                                "Lance l'application à chaque appui sur le bouton.",
-                                pal,
-                            )),
-                    );
-                }
-                Binding::GShift => {
-                    body = body.child(callout(
-                        cx,
-                        Tone::Info,
-                        "Maintenir ce bouton bascule temporairement tous les autres boutons sur la couche « G-Shift » (sélecteur en haut de la barre Remappings).",
-                    ));
-                }
-                Binding::MultiAction {
-                    tap,
-                    hold,
-                    double_tap,
-                    hold_ms,
-                } => {
-                    let hold_key = format!("multi_hold_ms:{cid:04x}");
-                    self.set_input_if_changed(
-                        &hold_key,
-                        hold_ms.to_string(),
-                        "350",
-                        window,
-                        cx,
-                    );
-                    let hold_input =
-                        self.input(&hold_key, hold_ms.to_string(), "350", window, cx);
-                    let mut multi_box = v_flex()
-                        .w_full()
-                        .gap(px(6.))
-                        .p(px(8.))
-                        .rounded(pal.control_radius)
-                        .border_1()
-                        .border_color(pal.border)
-                        .bg(theme::surface_inset());
-                    for (slot_idx, slot_label, slot_binding) in [
-                        (0usize, "Appui court", Some(tap.as_ref())),
-                        (1, "Appui long", hold.as_deref()),
-                        (2, "Double-clic", double_tap.as_deref()),
-                    ] {
-                        let cur_kind = slot_binding.map(binding_kind).unwrap_or(0);
-                        let mut row = h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .w(px(80.))
-                                    .flex_shrink_0()
-                                    .text_caption()
-                                    .text_color(pal.text_muted)
-                                    .child(slot_label),
+                                control_button("gshift-assign-pave-g")
+                                    .outline()
+                                    .label("Assigner au Pavé G (recommandé)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.assign_pave_g_as_gshift(cx);
+                                    })),
                             );
-                        for (k, lbl) in super::LEAF_BINDING_KINDS {
-                            row = row.child(
-                                chip(
-                                    format!("multi-{cid:04x}-{slot_idx}-{k}"),
-                                    lbl,
-                                    cur_kind == k,
-                                    pal,
-                                )
-                                .h(px(21.))
-                                .px(px(6.))
-                                .text_size(px(10.5))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_multi_slot_kind(cid, slot_idx, k, cx);
-                                })),
-                            );
-                        }
-                        multi_box = multi_box.child(row);
-                    }
-                    multi_box = multi_box.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(muted("Seuil appui long :", pal))
-                            .child(div().w(px(72.)).child(control_input(&hold_input)))
-                            .child(muted("ms", pal)),
-                    );
-                    body = body.child(multi_box);
-                }
-                Binding::Macro { macro_id } => {
-                    let mut row = h_flex().w_full().flex_wrap().items_center().gap_2();
-                    for (index, (id, name)) in macro_choices.iter().enumerate() {
-                        let selected = id == macro_id;
-                        let id_owned = id.clone();
-                        row = row.child(
-                            chip(
-                                format!("binding-macro-{cid:04x}-{index}"),
-                                name.clone(),
-                                selected,
-                                pal,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_binding_macro(cid, id_owned.clone(), cx)
-                            })),
-                        );
-                    }
-                    body = body.child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(6.))
-                            .child(muted("Macro à jouer", pal))
-                            .child(row),
-                    );
-                    if macro_choices.is_empty() {
-                        body = body.child(muted(
-                            "Aucune macro définie : créez-en une dans le sous-onglet « Macros ».",
-                            pal,
-                        ));
-                    } else if !macro_id.is_empty()
-                        && !macro_choices.iter().any(|(id, _)| id == macro_id)
-                    {
-                        body = body.child(muted(
-                            format!("Macro introuvable : {macro_id} (choisissez-en une autre)."),
-                            pal,
-                        ));
                     } else {
                         body = body.child(muted(
-                            "La macro est jouée à chaque appui sur le bouton.",
+                            format!(
+                                "Actif tant que {} est maintenu.",
+                                trigger_names.join(" ou ")
+                            ),
                             pal,
+                        ));
+                    }
+                }
+
+                let kind = binding_kind(&current);
+                let mut kinds_row = h_flex().w_full().flex_wrap().items_center().gap_2();
+                for (index, label) in BINDING_KINDS.iter().enumerate() {
+                    if self.buttons_gshift_layer && index == 5 {
+                        continue;
+                    }
+                    let selected = index == kind;
+                    kinds_row = kinds_row.child(
+                        chip(
+                            format!("binding-kind-{cid:04x}-{index}"),
+                            *label,
+                            selected,
+                            pal,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_binding_kind(cid, index, cx)
+                        })),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .child(muted("Choisir une action", pal))
+                        .child(kinds_row),
+                );
+
+                match &current {
+                    Binding::GShift => {
+                        body = body
+                            .child(callout(
+                                cx,
+                                Tone::Info,
+                                "Maintenir ce bouton active la couche secondaire (G-Shift) sur tous les autres boutons. Son propre remap secondaire est automatiquement bloqué.",
+                            ))
+                            .child(
+                                control_button("gshift-edit-secondary")
+                                    .outline()
+                                    .label("Configurer les actions secondaires →")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_gshift_secondary_editor(cid, cx);
+                                    })),
+                            );
+                    }
+                    Binding::MultiAction {
+                        tap,
+                        hold,
+                        double_tap,
+                        hold_ms,
+                    } => {
+                        body = body.child(self.render_multi_action_editor(
+                            cid,
+                            tap,
+                            hold.as_deref(),
+                            double_tap.as_deref(),
+                            *hold_ms,
+                            remap_active,
+                            macro_choices,
+                            pal,
+                            window,
+                            cx,
+                        ));
+                    }
+                    other => {
+                        body = body.child(self.render_leaf_binding_editor(
+                            BindingTarget::Direct(cid),
+                            other,
+                            remap_active,
+                            macro_choices,
+                            pal,
+                            window,
+                            cx,
                         ));
                     }
                 }
@@ -1626,12 +1457,488 @@ impl GHubApp {
         panel(pal, "Action du bouton", "square-pen", body)
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_multi_action_editor(
+        &mut self,
+        cid: u16,
+        tap: &Binding,
+        hold: Option<&Binding>,
+        double_tap: Option<&Binding>,
+        hold_ms: u32,
+        remap_active: bool,
+        macro_choices: &[(String, String)],
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hold_key = format!("multi_hold_ms:{cid:04x}");
+        self.set_input_if_changed(&hold_key, hold_ms.to_string(), "350", window, cx);
+        let hold_input = self.input(&hold_key, hold_ms.to_string(), "350", window, cx);
+        let active_slot = self.multi_active_slot.min(2);
+
+        let mut tabs_row = h_flex().w_full().items_stretch().gap(px(5.));
+        for (slot_idx, slot_title, opt_binding) in [
+            (0usize, "Appui court", Some(tap)),
+            (1, "Appui long", hold),
+            (2, "Double-clic", double_tap),
+        ] {
+            let selected = slot_idx == active_slot;
+            let subtitle = match opt_binding {
+                None | Some(Binding::Passthrough) => "Aucune".to_string(),
+                Some(b) => model::binding_label(b),
+            };
+            tabs_row = tabs_row.child(
+                div()
+                    .id(("multi-tab", (cid as usize) * 8 + slot_idx))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(7.))
+                    .py(px(6.))
+                    .rounded(pal.control_radius)
+                    .border_1()
+                    .border_color(if selected { theme::accent() } else { pal.border })
+                    .bg(if selected {
+                        theme::accent_tint()
+                    } else {
+                        pal.panel
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme::accent_tint_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.multi_active_slot = slot_idx;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if selected {
+                                theme::accent()
+                            } else {
+                                pal.text_muted
+                            })
+                            .child(slot_title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(pal.text_primary)
+                            .child(subtitle),
+                    ),
+            );
+        }
+
+        let active_binding = match active_slot {
+            0 => tap.clone(),
+            1 => hold.cloned().unwrap_or(Binding::Passthrough),
+            _ => double_tap.cloned().unwrap_or(Binding::Passthrough),
+        };
+        let cur_kind = binding_kind(&active_binding);
+        let mut kind_chips = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+        for (k, lbl) in super::LEAF_BINDING_KINDS {
+            kind_chips = kind_chips.child(
+                chip(
+                    format!("multi-{cid:04x}-{active_slot}-{k}"),
+                    lbl,
+                    cur_kind == k,
+                    pal,
+                )
+                .h(px(22.))
+                .px(px(7.))
+                .text_size(px(11.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_multi_slot_kind(cid, active_slot, k, cx);
+                })),
+            );
+        }
+
+        let slot_editor = self.render_leaf_binding_editor(
+            BindingTarget::MultiSlot(cid, active_slot),
+            &active_binding,
+            remap_active,
+            macro_choices,
+            pal,
+            window,
+            cx,
+        );
+
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .p(px(8.))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(theme::surface_inset())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(muted("Gestes du bouton", pal))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(muted("Seuil long :", pal))
+                            .child(div().w(px(64.)).child(control_input(&hold_input)))
+                            .child(muted("ms", pal)),
+                    ),
+            )
+            .child(tabs_row)
+            .child(divider(pal))
+            .child(kind_chips)
+            .child(slot_editor)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_leaf_binding_editor(
+        &mut self,
+        target: BindingTarget,
+        binding: &Binding,
+        remap_active: bool,
+        macro_choices: &[(String, String)],
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (key_prefix, app_path_prefix, app_args_prefix, id_tag) = match target {
+            BindingTarget::Direct(cid) => (
+                format!("binding_key:{cid:04x}"),
+                format!("binding_app_path:{cid:04x}"),
+                format!("binding_app_args:{cid:04x}"),
+                format!("d-{cid:04x}"),
+            ),
+            BindingTarget::MultiSlot(cid, slot) => (
+                format!("multi_key:{cid:04x}:{slot}"),
+                format!("multi_app_path:{cid:04x}:{slot}"),
+                format!("multi_app_args:{cid:04x}:{slot}"),
+                format!("m-{cid:04x}-{slot}"),
+            ),
+        };
+        let mut body = v_flex().w_full().min_w_0().gap(px(6.));
+        match binding {
+            Binding::Passthrough => {
+                body = body.child(muted(
+                    if matches!(target, BindingTarget::MultiSlot(_, _)) {
+                        "Aucune action configurée pour ce geste."
+                    } else if remap_active {
+                        "Le bouton garde son action native : DFWGHub intercepte l'appui et réémet lui-même le clic ou le geste d'origine (clics gauche/droit, palettes X1/X2, clic molette, inclinaisons, DPI Shift du pavé G, profil suivant du G9, paliers DPI des G7/G8)."
+                    } else {
+                        "Le bouton garde son action native."
+                    },
+                    pal,
+                ));
+            }
+            Binding::Disabled => {
+                body = body.child(muted(
+                    "Le clic est avalé : le bouton ne fait plus rien.",
+                    pal,
+                ));
+            }
+            Binding::DpiCycle => {
+                body = body.child(muted(
+                    "Chaque appui passe au palier DPI suivant du périphérique.",
+                    pal,
+                ));
+            }
+            Binding::SmartShiftToggle => {
+                body = body.child(muted(
+                    "Chaque appui bascule entre roue libre et roue crantée (si le matériel accepte l'écriture ; sinon l'action est consignée en erreur dans le journal).",
+                    pal,
+                ));
+            }
+            Binding::ProfileNext => {
+                body = body.child(muted(
+                    "Chaque appui active le profil suivant de la liste.",
+                    pal,
+                ));
+            }
+            Binding::MicMuteToggle => {
+                body = body.child(muted(
+                    "Coupe ou réactive le micro Windows par défaut (WASAPI : Discord, jeux, navigateur). Avec « Micro muté (Windows / WASAPI) » actif dans Éclairage → API, la souris passe instantanément en rouge.",
+                    pal,
+                ));
+            }
+            Binding::Key {
+                key,
+                ctrl,
+                alt,
+                shift,
+                win,
+            } => {
+                self.set_input_if_changed(
+                    &key_prefix,
+                    key.clone(),
+                    "ex. F13, A, ESPACE",
+                    window,
+                    cx,
+                );
+                let key_input =
+                    self.input(&key_prefix, key.clone(), "ex. F13, A, ESPACE", window, cx);
+                let capturing = self
+                    .key_capture_rx
+                    .as_ref()
+                    .is_some_and(|(cap_target, _)| *cap_target == target);
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_body()
+                                .text_color(pal.text_muted)
+                                .child("Touche :"),
+                        )
+                        .child(div().w(px(120.)).child(control_input(&key_input)))
+                        .child(
+                            control_button(format!("binding-capture-{id_tag}"))
+                                .outline()
+                                .label(if capturing {
+                                    "Appuyez…"
+                                } else {
+                                    "Capturer…"
+                                })
+                                .disabled(capturing)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start_key_capture(target, cx);
+                                })),
+                        ),
+                );
+                let mut mods = h_flex().w_full().flex_wrap().items_center().gap_3();
+                for (which, label, checked) in [
+                    (0usize, "Ctrl", *ctrl),
+                    (1, "Alt", *alt),
+                    (2, "Maj", *shift),
+                    (3, "Win", *win),
+                ] {
+                    mods = mods.child(
+                        toggle(format!("binding-mod-{id_tag}-{which}"), checked)
+                            .label(label)
+                            .accessibility_label(format!("Modificateur {label}"))
+                            .on_click(Self::on_switch(cx, move |this, value, _window, cx| {
+                                this.set_target_modifier(target, which, value, cx)
+                            })),
+                    );
+                }
+                body = body.child(mods);
+                if model::key_to_vk(key).is_none() {
+                    body = body.child(
+                        div()
+                            .text_body()
+                            .text_color(pal.text_danger)
+                            .child(format!(
+                                "Touche inconnue : « {key} ». Choisissez dans la liste ci-dessous ou saisissez F13, A, ESPACE, MEDIAPLAY, LWIN."
+                            )),
+                    );
+                }
+                let cat_idx = self.buttons_key_cat.min(model::KEY_CATEGORIES.len() - 1);
+                let mut cat_row = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+                for (idx, cat) in model::KEY_CATEGORIES.iter().enumerate() {
+                    cat_row = cat_row.child(
+                        chip(
+                            format!("key-cat-{id_tag}-{idx}"),
+                            cat.name,
+                            idx == cat_idx,
+                            pal,
+                        )
+                        .h(px(22.))
+                        .px(px(7.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.buttons_key_cat = idx;
+                            cx.notify();
+                        })),
+                    );
+                }
+                let current_vk = model::key_to_vk(key);
+                let mut keys_grid = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+                for (k_idx, opt) in model::KEY_CATEGORIES[cat_idx].keys.iter().enumerate() {
+                    let opt_vk = model::key_to_vk(opt.vk_name);
+                    let is_selected = current_vk.is_some() && current_vk == opt_vk;
+                    let vk_name = opt.vk_name;
+                    keys_grid = keys_grid.child(
+                        chip(
+                            format!("key-opt-{id_tag}-{cat_idx}-{k_idx}"),
+                            opt.label,
+                            is_selected,
+                            pal,
+                        )
+                        .h(px(22.))
+                        .px(px(7.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_target_key(target, vk_name, window, cx);
+                        })),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .p(px(8.))
+                        .rounded(pal.control_radius)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(if matches!(target, BindingTarget::MultiSlot(_, _)) {
+                            pal.panel
+                        } else {
+                            theme::surface_inset()
+                        })
+                        .child(cat_row)
+                        .child(divider(pal))
+                        .child(keys_grid),
+                );
+            }
+            Binding::LaunchApp { path, args } => {
+                self.set_input_if_changed(
+                    &app_path_prefix,
+                    path.clone(),
+                    "ex. wt.exe ou C:\\...\\app.exe",
+                    window,
+                    cx,
+                );
+                self.set_input_if_changed(
+                    &app_args_prefix,
+                    args.clone(),
+                    "arguments facultatifs",
+                    window,
+                    cx,
+                );
+                let path_input = self.input(
+                    &app_path_prefix,
+                    path.clone(),
+                    "ex. wt.exe ou C:\\...\\app.exe",
+                    window,
+                    cx,
+                );
+                let args_input = self.input(
+                    &app_args_prefix,
+                    args.clone(),
+                    "arguments facultatifs",
+                    window,
+                    cx,
+                );
+                let mut quick = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+                for (idx, (label, exe, default_args)) in [
+                    ("Terminal", "wt.exe", ""),
+                    ("Calculatrice", "calc.exe", ""),
+                    ("Explorateur", "explorer.exe", ""),
+                    ("Bloc-notes", "notepad.exe", ""),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let exe = *exe;
+                    let default_args = *default_args;
+                    quick = quick.child(
+                        chip(
+                            format!("app-preset-{id_tag}-{idx}"),
+                            *label,
+                            path.eq_ignore_ascii_case(exe),
+                            pal,
+                        )
+                        .h(px(22.))
+                        .px(px(7.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_target_app_preset(target, exe, default_args, window, cx);
+                        })),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(muted("Exécutable", pal))
+                                .child(div().flex_1().min_w(px(100.)).child(control_input(&path_input)))
+                                .child(
+                                    control_button(format!("binding-browse-{id_tag}"))
+                                        .outline()
+                                        .label("Parcourir…")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.browse_binding_app(target, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(muted("Arguments", pal))
+                                .child(div().flex_1().min_w(px(120.)).child(control_input(&args_input))),
+                        )
+                        .child(quick),
+                );
+            }
+            Binding::Macro { macro_id } => {
+                let mut row = h_flex().w_full().flex_wrap().items_center().gap_2();
+                for (index, (id, name)) in macro_choices.iter().enumerate() {
+                    let selected = id == macro_id;
+                    let id_owned = id.clone();
+                    row = row.child(
+                        chip(
+                            format!("binding-macro-{id_tag}-{index}"),
+                            name.clone(),
+                            selected,
+                            pal,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_target_macro(target, id_owned.clone(), cx)
+                        })),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .child(muted("Macro à jouer", pal))
+                        .child(row),
+                );
+                if macro_choices.is_empty() {
+                    body = body.child(muted(
+                        "Aucune macro définie : créez-en une dans le sous-onglet « Macros ».",
+                        pal,
+                    ));
+                } else if !macro_id.is_empty()
+                    && !macro_choices.iter().any(|(id, _)| id == macro_id)
+                {
+                    body = body.child(muted(
+                        format!("Macro introuvable : {macro_id} (choisissez-en une autre)."),
+                        pal,
+                    ));
+                }
+            }
+            Binding::GShift | Binding::MultiAction { .. } => {}
+        }
+        body
+    }
+
     /// Sélectionne un contrôle (point chaud, carte d'action ou liste) et
     /// affiche la vue du schéma (dessus ou profil) où il se trouve.
-    fn select_control(&mut self, cid: u16, cx: &mut Context<Self>) {
+    pub(super) fn select_control(&mut self, cid: u16, cx: &mut Context<Self>) {
         let changed = self.buttons_selected != cid;
         let prev_side = self.buttons_diagram_side;
         self.buttons_selected = cid;
+        if changed {
+            self.multi_active_slot = 0;
+        }
         if let Some(slot) = CONTROL_SLOTS.iter().find(|slot| slot.cid == cid) {
             self.buttons_diagram_side = slot.view == ControlView::Side;
         }

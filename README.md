@@ -1,6 +1,6 @@
 # DFWGHub
 
-![Licence MIT](https://img.shields.io/badge/licence-MIT-22c55e) ![Windows](https://img.shields.io/badge/plateforme-Windows-0ea5e9) ![Rust stable](https://img.shields.io/badge/Rust-stable-f97316) ![90 tests](https://img.shields.io/badge/tests-90%20(87%20par%20d%C3%A9faut)-3b82f6) ![Sans Electron](https://img.shields.io/badge/Electron-0-111827)
+![Licence MIT](https://img.shields.io/badge/licence-MIT-22c55e) ![Windows](https://img.shields.io/badge/plateforme-Windows-0ea5e9) ![Rust stable](https://img.shields.io/badge/Rust-stable-f97316) ![95 tests](https://img.shields.io/badge/tests-95%20(92%20par%20d%C3%A9faut)-3b82f6) ![Sans Electron](https://img.shields.io/badge/Electron-0-111827)
 
 **Le remplaçant léger de Logitech G HUB pour votre G502 X PLUS.** Un seul exécutable natif en Rust, une interface GPUI, une CLI complète et le protocole HID++ 2.0 piloté directement — sans Electron, sans compte Logitech, sans fenêtre de console.
 
@@ -15,6 +15,7 @@
 - **Tout est natif** : rendu **GPUI**, bibliothèque **HID++ 2.0** maison (`crates/logi-hid`), aucune dépendance Electron/Chromium.
 - **Les 11 boutons du G502 X PLUS sont remappables** : clics, palettes G4/G5, pavé G (DPI Shift maintenu), inclinaisons, G9/G8/G7 — via le **remap universel hybride** (canal HID direct ou espion 0x8110), couche secondaire **G-Shift**, gestes **Multi-action** (appui court / maintien / double-appui sans latence si aucun double-appui), sélecteur de touches en 1 clic par catégories (8 catégories + alias FR + **capture en 1 coup**), liaison **Lancer une app** (`Parcourir…` natif) et macros étendues (11 types d'étapes, modes **Une fois / Maintenu / Bascule**, **enregistreur clavier/souris en direct** à hooks temporaires).
 - **API RGB locale & automatisations intelligentes** : serveur HTTP/1.1 local (`http://127.0.0.1:27150`) et CLI `DFWGHub signal ...`, **voyant micro coupé (WASAPI)** opt-in, **flash LED de palier DPI** (couleur par palier), **LIGHTSYNC par profil**, **alertes LED batterie** (≤ 15 % rouge, 100 % charge vert), **minuteur Pomodoro** (`25/5`, `50/10`), **raccourcis globaux Windows** (`RegisterHotKey`, 0 % CPU) et extrait **Hook Claude Code (`settings.json`)**.
+- **Profils 100 % complets & sélecteur global** : chaque profil embarque DPI, **paliers G8/G7 + couleurs + cyclage/butée + flash LED**, taux de rapport, SmartShift, LIGHTSYNC, boutons **Primaire + G-Shift** et macros ; le **sélecteur déroulant dans la barre de navigation** permet de basculer à tout moment avec **enregistrement automatique** de chaque modification dans le profil actif.
 - **Profils & télémétrie sobres** : bascule par application **et titre de fenêtre** (sous-chaîne, priorité `app+titre > titre > app > défaut`), **import/export JSON portable** (profils + macros sans collision), **estimation d'autonomie + mini-graphe batterie** (120 échantillons) et **testeur Hz & clics en direct** opt-in (0 % CPU hors test).
 - **Les 7 onglets couvrent tout** : Périphériques, Capteurs, Boutons & macros, Éclairage LIGHTSYNC, Profils & applications, Journal, Mises à jour.
 - **Zone de notification** : fermer la fenêtre laisse le moteur et les remappings actifs ; l'icône affiche la **batterie en direct** et son menu permet d'ouvrir, mettre en pause ou quitter proprement.
@@ -69,13 +70,31 @@ DFWGHub expose une API HTTP/1.1 JSON **uniquement en loopback** (`http://127.0.0
 
 - **Priorité & restauration automatique** : les signaux externes forment une couche prioritaire (par `priority`, puis le plus récent) qui met en pause l'animation normale ; à l'expiration (`duration_ms`) ou à l'effacement, DFWGHub **restaure automatiquement** l'éclairage habituel.
 - **Authentification optionnelle** : si `rgb_api_token` est défini dans `config.json`, chaque requête doit envoyer `Authorization: Bearer <jeton>` ou `X-DFWGHub-Token: <jeton>` (HTTP `401` sinon).
-- **Contrôle dans l'interface** : onglet **Éclairage → API & Signaux** (activation/désactivation, port rechargé à chaud, état d'écoute, automatisations intelligentes opt-in : voyant micro coupé WASAPI, alertes batterie LED, minuteur Pomodoro `25/5` ou `50/10`, raccourci global `RegisterHotKey` sans polling pour effacer le signal ou passer au profil suivant, boutons de test en 1 clic, extraits copiables dont **Hook Claude Code `settings.json`**, et bandeau persistant `Signal actif` sur tous les modes).
+- **Contrôle dans l'interface** : onglet **Éclairage → API & Signaux** (activation/désactivation, port rechargé à chaud, état d'écoute, automatisations intelligentes opt-in : voyant micro coupé Windows/WASAPI couplable à l'action **Basculer micro** dans Boutons, alertes batterie LED, minuteur Pomodoro `25/5` ou `50/10`, raccourci global `RegisterHotKey` sans polling, gestion des **préréglages personnalisés**, boutons de test en 1 clic, extraits copiables dont **Hook Claude Code `settings.json`**, et bandeau persistant `Signal actif`).
+- **Intégration agents IA (`SKILL.md`)** : un skill prêt à l'emploi est fourni sur GitHub : [`.agents/skills/dfwghub-rgb/SKILL.md`](https://github.com/DualsFWShield/DFWGHUB/blob/main/.agents/skills/dfwghub-rgb/SKILL.md) (découverte via `/api/v1/rgb/capabilities`, table événement → signal, signaux libres et création de préréglages).
+
+### Skill IA (installation en 1 prompt)
+
+Copiez-collez ce prompt dans Antigravity, Claude Code, Codex ou Cursor pour installer automatiquement le skill depuis [`DualsFWShield/DFWGHUB`](https://github.com/DualsFWShield/DFWGHUB/blob/main/.agents/skills/dfwghub-rgb/SKILL.md) :
+
+```text
+Installe le skill DFWGHub RGB depuis https://raw.githubusercontent.com/DualsFWShield/DFWGHUB/main/.agents/skills/dfwghub-rgb/SKILL.md dans mon dossier de skills global (~/.agents/skills/dfwghub-rgb/SKILL.md), vérifie que l'API locale http://127.0.0.1:27150/api/v1/rgb/capabilities répond, et utilise désormais ce skill pour signaler sur ma souris quand tu as besoin de moi ou quand une tâche est terminée.
+```
+
+Ou en une ligne PowerShell :
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.agents\skills\dfwghub-rgb" | Out-Null; Invoke-WebRequest "https://raw.githubusercontent.com/DualsFWShield/DFWGHUB/main/.agents/skills/dfwghub-rgb/SKILL.md" -OutFile "$HOME\.agents\skills\dfwghub-rgb\SKILL.md"
+```
 
 | Méthode & route | Rôle |
 |---|---|
 | `GET /api/v1/status` | État du serveur, profil actif, signal actif et périphériques détectés. |
-| `GET /api/v1/rgb/presets` | Liste des préréglages disponibles (`attention`, `done`, `working`, `build_ok`, `build_fail`, `warning`, `notify`). |
-| `POST /api/v1/rgb/preset/<nom>` | Active un préréglage (corps JSON optionnel pour surcharger `label`, `source`, `duration_ms`, `brightness`, `speed_ms`, `priority`). |
+| `GET /api/v1/rgb/capabilities` | Manifeste de découverte pour agents IA (préréglages intégrés et personnalisés avec descriptions, effets, formats de couleur, routes et authentification). |
+| `GET /api/v1/rgb/presets` | Liste des préréglages intégrés et personnalisés (`builtin: true/false`, `description`). |
+| `POST /api/v1/rgb/presets` | Crée ou met à jour un préréglage personnalisé persistant (enregistré dans `config.json`). |
+| `DELETE /api/v1/rgb/presets/<nom>` | Supprime un préréglage personnalisé. |
+| `POST /api/v1/rgb/preset/<nom>` | Active un préréglage intégré ou personnalisé (corps JSON optionnel pour surcharger `label`, `source`, `duration_ms`, `brightness`, `speed_ms`, `priority`). |
 | `POST /api/v1/rgb/signal` | Envoie un signal personnalisé (`effect` : `solid`, `blink`, `flash`, `pulse`, `wave`, `progress` ; `color` par nom FR/EN, `#RRGGBB` ou `[r,g,b]`). |
 | `POST /api/v1/rgb/leds` | Pilote directement les 8 LEDs (`"leds": [[r,g,b], ...]`). |
 | `DELETE /api/v1/rgb/signal[/<id>]` | Efface un signal précis ou tous les signaux actifs et restaure l'éclairage normal. |
@@ -213,7 +232,7 @@ DFWGHub run
 ### Configuration
 
 - **Fichier** : `%APPDATA%\DFWGHub\config.json` (Linux/macOS : `$XDG_CONFIG_HOME/DFWGHub/config.json` ou `~/.config/DFWGHub/config.json`).
-- **Contenu** : `active_profile`, `auto_switch`, `routing_enabled`, `rgb_api_enabled` (défaut `true`), `rgb_api_port` (défaut `27150`), `rgb_api_token` (optionnel), `rgb_mic_mute_enabled`, `rgb_battery_alerts`, `global_hotkeys_enabled`, `hotkey_clear_signal`, `hotkey_next_profile`, `profiles` (application et `window_title` associés, DPI, taux, SmartShift, `rgb` par profil, `buttons` et `gshift_buttons` par CID), `macros` (`play_mode` : `once`/`while_held`/`toggle`), `devices` (paliers DPI, `dpi_stage_colors`, `dpi_flash_enabled`, `dpi_cycle`, taux mémorisé, réglage RGB complet) et éventuellement `update_repo`.
+- **Contenu** : `active_profile`, `auto_switch`, `routing_enabled`, `rgb_api_enabled` (défaut `true`), `rgb_api_port` (défaut `27150`), `rgb_api_token` (optionnel), `rgb_custom_presets`, `rgb_mic_mute_enabled`, `rgb_battery_alerts`, `global_hotkeys_enabled`, `hotkey_clear_signal`, `hotkey_next_profile`, `profiles` (application et `window_title` associés, DPI, taux, SmartShift, `rgb` par profil, `buttons` et `gshift_buttons` par CID), `macros` (`play_mode` : `once`/`while_held`/`toggle`), `devices` (paliers DPI, `dpi_stage_colors`, `dpi_flash_enabled`, `dpi_cycle`, taux mémorisé, réglage RGB complet) et éventuellement `update_repo`.
 - **Robustesse** : fichier absent ou illisible → valeurs par défaut, routage désactivé. Si `%APPDATA%\DFWGHub\config.json` n'existe pas encore, l'ancien `%APPDATA%\ghub-lite\config.json` est lu pour ne rien perdre ; le premier enregistrement écrit au nouvel emplacement.
 
 ### Compilation, tests et CI
@@ -223,12 +242,12 @@ Prérequis : **Rust stable** et les outils de compilation **MSVC** (Visual Studi
 ```powershell
 cargo build --release --locked -p dfwghub       # binaire : target\release\DFWGHub.exe
 cargo test -q -p logi-hid                       # 29 tests
-cargo test -q -p dfwghub                        # 61 tests (3 ignorés par défaut)
+cargo test -q -p dfwghub                        # 66 tests (3 ignorés par défaut)
 cargo run -p logi-hid --example probe           # sonde matérielle en lecture seule
 makensis /DVERSION=0.1.0 installer\DFWGHub.nsi  # installateur (après build release, dist\ existant)
 ```
 
-Total : **90 tests**, dont **87 exécutés par défaut**. Les 3 ignorés sont `dump_badge_previews` (aperçus GDI de l'icône, à lancer avec `-- --ignored`) et deux tests réseau `network_*` qui interrogent réellement l'API GitHub. Un build de type CI définit `DFWGHUB_BUILD_ID=0.1.0-build.N` (intégré au binaire et comparé par la mise à jour).
+Total : **95 tests**, dont **92 exécutés par défaut**. Les 3 ignorés sont `dump_badge_previews` (aperçus GDI de l'icône, à lancer avec `-- --ignored`) et deux tests réseau `network_*` qui interrogent réellement l'API GitHub. Un build de type CI définit `DFWGHUB_BUILD_ID=0.1.0-build.N` (intégré au binaire et comparé par la mise à jour).
 
 Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) s'exécute à **chaque push** et manuellement sur `windows-latest` :
 

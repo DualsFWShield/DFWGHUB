@@ -1278,6 +1278,20 @@ fn cmd_signal(
             api_token.as_deref(),
             None,
         )?,
+        "presets" | "list" => crate::rgb_api::send_local_request(
+            api_port,
+            "GET",
+            "/api/v1/rgb/presets",
+            api_token.as_deref(),
+            None,
+        )?,
+        "capabilities" | "caps" => crate::rgb_api::send_local_request(
+            api_port,
+            "GET",
+            "/api/v1/rgb/capabilities",
+            api_token.as_deref(),
+            None,
+        )?,
         "clear" | "off" | "reset" => {
             let path = match id.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(sig_id) => format!("/api/v1/rgb/signal/{}", sig_id.trim()),
