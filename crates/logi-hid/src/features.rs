@@ -101,11 +101,59 @@ pub struct OnboardInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RgbEffectEntry {
+    pub index: u8,
+    pub id: u16,
+    pub capabilities: u16,
+    pub period: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RgbZoneInfo {
+    pub index: u8,
+    pub location: u16,
+    pub effects: Vec<RgbEffectEntry>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RgbZoneEffect {
+    Off,
+    Fixed {
+        color: [u8; 3],
+        brightness: u8,
+    },
+    Cycle {
+        period_ms: u16,
+        brightness: u8,
+    },
+    Breathing {
+        color: [u8; 3],
+        period_ms: u16,
+        brightness: u8,
+    },
+    Wave {
+        period_ms: u16,
+        brightness: u8,
+        direction: u8,
+    },
+    Ripple {
+        color: [u8; 3],
+        period_ms: u16,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RgbInfo {
     pub zone_count: u8,
     pub readable: bool,
     pub mode: u8,
     pub last_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub zones: Vec<RgbZoneInfo>,
+    #[serde(default)]
+    pub led_ids: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_leds: Option<[[u8; 3]; 8]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +209,8 @@ pub fn feature_name(id: u16) -> String {
         feature_id::EXTENDED_REPORT_RATE => "Extended report rate".into(),
         feature_id::COLOR_LED_EFFECTS => "Color LED effects".into(),
         feature_id::RGB_EFFECTS => "RGB effects".into(),
+        feature_id::PER_KEY_LIGHTING => "Per-key lighting".into(),
+        feature_id::PER_KEY_LIGHTING_V2 => "Per-key lighting V2".into(),
         feature_id::ONBOARD_PROFILES => "Onboard profiles".into(),
         feature_id::MOUSE_BUTTON_SPY => "Mouse button spy".into(),
         other => format!("Feature {other:04X}"),
@@ -826,47 +876,151 @@ impl<T: Transport> Device<T> {
         Ok(Some(onboard))
     }
 
-    /// Probes RGB_EFFECTS (0x8071). Function 0 takes the zone/effect filter and
-    /// returns the zone count at byte 2 and capability bits (bit 0 = readable).
+    /// Probes RGB_EFFECTS (0x8071) and PER_KEY_LIGHTING_V2 (0x8081).
     pub fn rgb_info(&mut self) -> Result<Option<RgbInfo>> {
-        let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
+        let rgb_feat = self.client.feature(feature_id::RGB_EFFECTS)?;
+        let pk_feat = self.client.feature(feature_id::PER_KEY_LIGHTING_V2)?;
+        if rgb_feat.is_none() && pk_feat.is_none() {
             return Ok(None);
-        };
-        let reply = self.client.request_raw(info.index, 0, &[0xFF, 0xFF, 0x00])?;
-        let zone_count = reply.byte(2).unwrap_or(0);
-        let caps = be_u16(&reply.data, 3).unwrap_or(0);
+        }
+
+        let mut zone_count = 0u8;
+        let mut readable = false;
+        let mut zones = Vec::new();
+        if let Some(info) = rgb_feat {
+            let reply = self.client.request_raw(info.index, 0, &[0xFF, 0xFF, 0x00])?;
+            zone_count = reply.byte(2).unwrap_or(0);
+            let caps_lo = be_u16(&reply.data, 3).unwrap_or(0);
+            let caps_hi = be_u16(&reply.data, 5).unwrap_or(0);
+            readable = ((caps_hi | caps_lo) & 0x01) != 0;
+            for zone in 0..zone_count.min(8) {
+                let zreply = match self.client.request_raw(info.index, 0, &[zone, 0xFF, 0x00]) {
+                    Ok(r) => r,
+                    Err(Error::DeviceError { .. }) => continue,
+                    Err(err) => return Err(err),
+                };
+                let location = be_u16(&zreply.data, 2).unwrap_or(0);
+                let count = zreply.byte(4).unwrap_or(0).min(16);
+                let mut effects = Vec::new();
+                for effect in 0..count {
+                    let ereply = match self.client.request_raw(info.index, 0, &[zone, effect, 0x00]) {
+                        Ok(r) => r,
+                        Err(Error::DeviceError { .. }) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if let Some(id) = be_u16(&ereply.data, 2) {
+                        effects.push(RgbEffectEntry {
+                            index: effect,
+                            id,
+                            capabilities: be_u16(&ereply.data, 4).unwrap_or(0),
+                            period: be_u16(&ereply.data, 6).unwrap_or(0),
+                        });
+                    }
+                }
+                zones.push(RgbZoneInfo {
+                    index: zone,
+                    location,
+                    effects,
+                });
+            }
+        }
+
+        let mut led_ids = Vec::new();
+        if let Some(pk) = pk_feat {
+            let mut bitmap = Vec::new();
+            for page in 0..3u8 {
+                let reply = match self.client.request_raw(pk.index, 0, &[0x00, page]) {
+                    Ok(r) => r,
+                    Err(Error::DeviceError { .. }) => break,
+                    Err(err) => return Err(err),
+                };
+                if reply.data.len() > 2 {
+                    bitmap.extend_from_slice(&reply.data[2..]);
+                }
+            }
+            for i in 1..255usize {
+                let byte_idx = i / 8;
+                let bit_idx = i % 8;
+                if let Some(byte) = bitmap.get(byte_idx) {
+                    if (byte >> bit_idx) & 0x01 != 0 {
+                        led_ids.push(i as u8);
+                    }
+                }
+            }
+        }
+
         Ok(Some(RgbInfo {
             zone_count,
-            readable: caps & 0x01 != 0,
+            readable,
             mode: 0,
             last_color: None,
+            zones,
+            led_ids,
+            live_leds: None,
         }))
     }
 
-    /// Cherche l'index de l'effet « Static » (ID 0x0001) d'une zone RGB :
-    /// fn0(zone, 0xFF, 0) renvoie le nombre d'effets, fn0(zone, i, 0) renvoie
-    /// l'ID de l'effet i dans les octets 2..3.
-    fn rgb_static_effect(&mut self, feature_index: u8, zone: u8) -> Result<Option<u8>> {
+    /// Requête HID++ avec nouvelle tentative sur erreur transitoire BUSY (0x08).
+    fn request_with_busy_retry(
+        &mut self,
+        feature_index: u8,
+        function: u8,
+        params: &[u8],
+    ) -> Result<Reply> {
+        const BACKOFF_MS: [u64; 3] = [30, 60, 90];
+        let mut last_err = None;
+        for attempt in 0..=BACKOFF_MS.len() {
+            match self.client.request_raw(feature_index, function, params) {
+                Ok(reply) => return Ok(reply),
+                Err(err @ Error::DeviceError { code: 0x08, .. }) if attempt < BACKOFF_MS.len() => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or(Error::DeviceError {
+            feature: feature_index,
+            function,
+            code: 0x08,
+        }))
+    }
+
+    fn rgb_zone_effects(&mut self, feature_index: u8, zone: u8) -> Result<Vec<RgbEffectEntry>> {
         let info = self.client.request_raw(feature_index, 0, &[zone, 0xFF, 0x00])?;
         let count = info.byte(4).unwrap_or(0).min(16);
+        let mut effects = Vec::new();
         for effect in 0..count {
             let reply = match self.client.request_raw(feature_index, 0, &[zone, effect, 0x00]) {
                 Ok(reply) => reply,
                 Err(Error::DeviceError { .. }) => continue,
                 Err(err) => return Err(err),
             };
-            if be_u16(&reply.data, 2) == Some(0x0001) {
-                return Ok(Some(effect));
+            if let Some(id) = be_u16(&reply.data, 2) {
+                effects.push(RgbEffectEntry {
+                    index: effect,
+                    id,
+                    capabilities: be_u16(&reply.data, 4).unwrap_or(0),
+                    period: be_u16(&reply.data, 6).unwrap_or(0),
+                });
             }
         }
-        Ok(None)
+        Ok(effects)
     }
 
-    /// Couleur fixe contrôlée par l'hôte, d'après le comportement public de
-    /// Solaar pour RGB_EFFECTS (0x8071) : SetSWControl(fn 5) [
-    /// 0x01, 0x03, 0x04], puis écriture d'effet de zone (fn 1) avec
-    /// [zone, index_effet, R, G, B, 0…, 0x01]. Validé sur G502 X PLUS réelle.
-    pub fn rgb_set_color(&mut self, zone: u8, rgb: [u8; 3]) -> Result<bool> {
+    fn scale_rgb(color: [u8; 3], brightness: u8) -> [u8; 3] {
+        let scale = brightness.min(100) as u32;
+        [
+            ((color[0] as u32 * scale + 50) / 100) as u8,
+            ((color[1] as u32 * scale + 50) / 100) as u8,
+            ((color[2] as u32 * scale + 50) / 100) as u8,
+        ]
+    }
+
+    /// Applique un effet RGB complet (0x8071) sur une zone selon les formats de
+    /// paramètres documentés par Solaar. Renvoie `Ok(false)` si la fonction ou
+    /// l'effet demandé n'est pas exposé par la zone.
+    pub fn rgb_set_effect(&mut self, zone: u8, effect: RgbZoneEffect) -> Result<bool> {
         let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
             return Ok(false);
         };
@@ -875,15 +1029,181 @@ impl<T: Transport> Device<T> {
                 "RGB zone index {zone} is out of range"
             )));
         }
-        let Some(effect) = self.rgb_static_effect(info.index, zone)? else {
+        let entries = self.rgb_zone_effects(info.index, zone)?;
+        let find_id = |target: u16| entries.iter().find(|entry| entry.id == target).map(|e| (e.index, e.id));
+
+        let mut params = [0u8; 10];
+        let Some((effect_idx, _matched_id)) = (match effect {
+            RgbZoneEffect::Off => find_id(0x0000).or_else(|| find_id(0x0001)),
+            RgbZoneEffect::Fixed { color, brightness } => {
+                let scaled = Self::scale_rgb(color, brightness);
+                params[0] = scaled[0];
+                params[1] = scaled[1];
+                params[2] = scaled[2];
+                find_id(0x0001)
+            }
+            RgbZoneEffect::Cycle { period_ms, brightness } => {
+                let p = period_ms.max(100).to_be_bytes();
+                let bright = brightness.min(100);
+                if let Some(found) = find_id(0x0015) {
+                    params[1] = 255;
+                    params[6] = p[0];
+                    params[7] = p[1];
+                    params[8] = bright;
+                    Some(found)
+                } else if let Some(found) = find_id(0x0003) {
+                    params[5] = p[0];
+                    params[6] = p[1];
+                    params[7] = bright;
+                    Some(found)
+                } else {
+                    None
+                }
+            }
+            RgbZoneEffect::Breathing {
+                color,
+                period_ms,
+                brightness,
+            } => {
+                let p = period_ms.max(100).to_be_bytes();
+                params[0] = color[0];
+                params[1] = color[1];
+                params[2] = color[2];
+                params[3] = p[0];
+                params[4] = p[1];
+                params[6] = brightness.min(100);
+                find_id(0x000A)
+            }
+            RgbZoneEffect::Wave {
+                period_ms,
+                brightness,
+                direction,
+            } => {
+                let p = period_ms.max(100).to_be_bytes();
+                let bright = brightness.min(100);
+                if let Some(found) = find_id(0x0016) {
+                    params[1] = 255;
+                    params[6] = p[0];
+                    params[7] = p[1];
+                    params[8] = bright;
+                    params[9] = direction;
+                    Some(found)
+                } else if let Some(found) = find_id(0x0004) {
+                    params[6] = p[0];
+                    params[7] = p[1];
+                    params[9] = direction;
+                    Some(found)
+                } else {
+                    None
+                }
+            }
+            RgbZoneEffect::Ripple { color, period_ms } => {
+                let rp = (period_ms / 100).clamp(2, 200).to_be_bytes();
+                if let Some(found) = find_id(0x0017) {
+                    params[0] = color[0];
+                    params[1] = color[1];
+                    params[2] = color[2];
+                    params[3] = 255;
+                    params[6] = rp[0];
+                    params[7] = rp[1];
+                    Some(found)
+                } else if let Some(found) = find_id(0x000B) {
+                    params[0] = color[0];
+                    params[1] = color[1];
+                    params[2] = color[2];
+                    params[4] = rp[0];
+                    params[5] = rp[1];
+                    Some(found)
+                } else {
+                    None
+                }
+            }
+        }) else {
             return Ok(false);
         };
-        self.client.request_raw(info.index, 5, &[0x01, 0x03, 0x04])?;
-        let payload = [
-            zone, effect, rgb[0], rgb[1], rgb[2], 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
-        ];
-        self.client.request_raw(info.index, 1, &payload)?;
+
+        self.request_with_busy_retry(info.index, 5, &[0x01, 0x03, 0x04])?;
+        let mut payload = [0u8; 13];
+        payload[0] = zone;
+        payload[1] = effect_idx;
+        payload[2..12].copy_from_slice(&params);
+        payload[12] = 0x01;
+        self.request_with_busy_retry(info.index, 1, &payload)?;
         Ok(true)
+    }
+
+    /// Couleur fixe contrôlée par l'hôte via `rgb_set_effect`.
+    pub fn rgb_set_color(&mut self, zone: u8, rgb: [u8; 3]) -> Result<bool> {
+        self.rgb_set_effect(
+            zone,
+            RgbZoneEffect::Fixed {
+                color: rgb,
+                brightness: 100,
+            },
+        )
+    }
+
+    /// Prend le contrôle logiciel 0x8071 et désactive le moteur d'effets
+    /// interne pour permettre l'adressage LED par LED (0x8081) sur G502 X PLUS.
+    pub fn rgb_prepare_per_led(&mut self) -> Result<bool> {
+        let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
+            return Ok(self.client.feature(feature_id::PER_KEY_LIGHTING_V2)?.is_some());
+        };
+        let count = self
+            .client
+            .request_raw(info.index, 0, &[0x00, 0xFF, 0x00])
+            .ok()
+            .and_then(|r| r.byte(4))
+            .unwrap_or(0);
+        self.request_with_busy_retry(info.index, 5, &[0x01, 0x03, 0x04])?;
+        let payload = [0xFF, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+        match self.request_with_busy_retry(info.index, 1, &payload) {
+            Ok(_) | Err(Error::DeviceError { .. }) => Ok(true),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Envoie une trame couleur LED par LED (0x8081, paquets de 4 LEDs puis
+    /// FrameEnd fn 7). Si `0x8081` est absente, applique la moyenne en fixe.
+    pub fn rgb_set_per_led_frame(&mut self, leds: &[(u8, [u8; 3])], settle: bool) -> Result<bool> {
+        if leds.is_empty() {
+            return Ok(false);
+        }
+        if let Some(pk) = self.client.feature(feature_id::PER_KEY_LIGHTING_V2)? {
+            let passes = if settle { 2 } else { 1 };
+            for _ in 0..passes {
+                for chunk in leds.chunks(4) {
+                    let mut data = Vec::with_capacity(chunk.len() * 4);
+                    for (id, color) in chunk {
+                        data.push(*id);
+                        data.push(color[0]);
+                        data.push(color[1]);
+                        data.push(color[2]);
+                    }
+                    self.request_with_busy_retry(pk.index, 1, &data)?;
+                }
+                self.request_with_busy_retry(pk.index, 7, &[0x00])?;
+            }
+            return Ok(true);
+        }
+        if self.client.feature(feature_id::RGB_EFFECTS)?.is_some() {
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for (_, c) in leds {
+                r += c[0] as u32;
+                g += c[1] as u32;
+                b += c[2] as u32;
+            }
+            let n = leds.len() as u32;
+            let avg = [(r / n) as u8, (g / n) as u8, (b / n) as u8];
+            return self.rgb_set_effect(
+                0,
+                RgbZoneEffect::Fixed {
+                    color: avg,
+                    brightness: 100,
+                },
+            );
+        }
+        Ok(false)
     }
 
     /// Returns lighting control to the onboard firmware.

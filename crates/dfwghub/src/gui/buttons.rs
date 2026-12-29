@@ -222,7 +222,7 @@ const MOUSE_Y: f32 = (STAGE_H - MOUSE_H) / 2.;
 const MOUSE_IMAGE_PNG: &[u8] = include_bytes!("../../assets/g502x_plus.png");
 
 /// Image GPUI du visuel de la souris, décodée une seule fois puis réutilisée.
-fn mouse_image() -> Arc<Image> {
+pub(super) fn mouse_image() -> Arc<Image> {
     static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
     IMAGE
         .get_or_init(|| {

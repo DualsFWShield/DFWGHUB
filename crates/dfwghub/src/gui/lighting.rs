@@ -1,22 +1,32 @@
-//! Onglet « Éclairage » : couleur de zone via RGB_EFFECTS (0x8071), séquence
-//! expérimentale reprise du comportement public de Solaar.
+//! Onglet « Éclairage » : contrôle LIGHTSYNC complet (0x8071 + 0x8081).
+//!
+//! Reprend les trois modes de G HUB : Préréglages (8 effets), Freestyle
+//! (8 LEDs individuelles sur le visuel G502 X PLUS avec Sélection / Pinceau)
+//! et Animations logicielles multi-LEDs, plus le contrôle d'Éclairage
+//! dynamique Windows.
 
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px, relative, rgb,
+    Window, div, img, px, relative, rgb,
 };
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 
+use super::buttons::mouse_image;
 use super::theme::{self, Palette, Typography as _};
-use super::widgets::{self, Tone, callout, control_button, control_input, muted, panel};
-use super::GHubApp;
+use super::widgets::{
+    self, Tone, badge, chip, control_button, control_input, divider, icon, muted, panel, toggle,
+};
+use super::{GHubApp, SliderKind};
 use crate::engine::SharedState;
-use crate::model::{self, RgbSetting};
+use crate::model::{self, RgbAnimationKind, RgbMode, RgbPresetEffect, RgbSetting};
+use crate::rgb_live;
 
 const PRESETS: [(&str, [u8; 3]); 7] = [
-    ("Bleu Logitech", [0, 102, 255]),
+    ("Bleu", [0, 102, 255]),
     ("Cyan", [0, 229, 255]),
     ("Vert", [0, 255, 70]),
     ("Violet", [160, 60, 255]),
@@ -24,6 +34,39 @@ const PRESETS: [(&str, [u8; 3]); 7] = [
     ("Blanc", [255, 255, 255]),
     ("Éteint", [0, 0, 0]),
 ];
+
+const DIRECTIONS: [(u8, &str); 5] = [
+    (1, "Droite"),
+    (6, "Gauche"),
+    (3, "Centre → Ext"),
+    (8, "Ext → Centre"),
+    (0, "Cycle"),
+];
+
+/// Dimensions logiques de la scène « souris » de l'onglet Éclairage.
+const STAGE_W: f32 = 366.;
+const STAGE_H: f32 = 356.;
+const MOUSE_W: f32 = 205.;
+const MOUSE_H: f32 = 340.;
+const MOUSE_X: f32 = (STAGE_W - MOUSE_W) / 2.;
+const MOUSE_Y: f32 = (STAGE_H - MOUSE_H) / 2.;
+
+/// Positions des 8 LEDs le long de la barre lumineuse en Y du G502 X PLUS
+/// (coordonnées logiques dans `STAGE_W × STAGE_H`).
+const LED_POSITIONS: [(f32, f32); 8] = [
+    (128., 237.),
+    (148., 254.),
+    (173., 266.),
+    (197., 270.),
+    (221., 268.),
+    (242., 264.),
+    (255., 242.),
+    (245., 294.),
+];
+
+fn color_u32(color: [u8; 3]) -> u32 {
+    ((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32
+}
 
 fn color_chip(
     id: impl Into<ElementId>,
@@ -42,7 +85,6 @@ fn color_chip(
     } else {
         pal.control_active
     };
-    let swatch = rgb(((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32);
     div()
         .id(id)
         .flex()
@@ -51,7 +93,7 @@ fn color_chip(
         .justify_center()
         .gap(px(5.))
         .h(px(26.))
-        .px(px(6.))
+        .px(px(7.))
         .rounded(pal.control_radius)
         .border_1()
         .border_color(if selected {
@@ -64,7 +106,7 @@ fn color_chip(
         } else {
             pal.control
         })
-        .text_size(px(12.5))
+        .text_size(px(12.))
         .line_height(relative(1.2))
         .font_weight(if selected {
             FontWeight::SEMIBOLD
@@ -82,9 +124,112 @@ fn color_chip(
                 .rounded_full()
                 .border_1()
                 .border_color(pal.text_muted.opacity(0.45))
-                .bg(swatch),
+                .bg(rgb(color_u32(color))),
         )
         .child(label.into())
+}
+
+fn dot_swatch(
+    id: impl Into<ElementId>,
+    color: [u8; 3],
+    selected: bool,
+    pal: Palette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .rounded_full()
+        .border_1()
+        .border_color(if selected {
+            theme::accent()
+        } else {
+            pal.border
+        })
+        .bg(if selected {
+            theme::accent_tint()
+        } else {
+            pal.control
+        })
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(12.))
+                .rounded_full()
+                .border_1()
+                .border_color(pal.text_muted.opacity(0.35))
+                .bg(rgb(color_u32(color))),
+        )
+}
+
+fn preview_leds_for_setting(
+    setting: &RgbSetting,
+    live_leds: Option<[[u8; 3]; 8]>,
+) -> [[u8; 3]; 8] {
+    if let Some(live) = live_leds {
+        return live;
+    }
+    match setting.mode {
+        RgbMode::Freestyle => setting
+            .freestyle_leds
+            .map(|c| rgb_live::apply_brightness(c, setting.brightness)),
+        RgbMode::Animations => rgb_live::render_animation_frame(
+            setting.animation,
+            0.0,
+            setting.period_ms,
+            setting.color,
+            setting.secondary_color,
+            setting.brightness,
+        ),
+        RgbMode::Presets => match setting.preset {
+            RgbPresetEffect::Off => [[0, 0, 0]; 8],
+            RgbPresetEffect::Fixed | RgbPresetEffect::Breathing | RgbPresetEffect::Pulsar => {
+                [rgb_live::apply_brightness(setting.color, setting.brightness); 8]
+            }
+            RgbPresetEffect::Cycle => {
+                let mut out = [[0u8; 3]; 8];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = rgb_live::apply_brightness(
+                        rgb_live::hsv_to_rgb(i as f32 / 8.0, 1.0, 1.0),
+                        setting.brightness,
+                    );
+                }
+                out
+            }
+            RgbPresetEffect::Wave => {
+                let mut out = [[0u8; 3]; 8];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let pos = if setting.direction == 6 {
+                        (7 - i) as f32 / 8.0
+                    } else if setting.direction == 3 || setting.direction == 8 {
+                        ((i as f32 - 3.5).abs()) / 4.0
+                    } else {
+                        i as f32 / 8.0
+                    };
+                    *slot = rgb_live::apply_brightness(
+                        rgb_live::hsv_to_rgb(pos, 1.0, 1.0),
+                        setting.brightness,
+                    );
+                }
+                out
+            }
+            RgbPresetEffect::ScreenSampler => {
+                [[0, 180, 220], [0, 200, 255], [40, 160, 255], [90, 120, 255], [140, 90, 255], [90, 120, 255], [40, 160, 255], [0, 200, 255]]
+                    .map(|c| rgb_live::apply_brightness(c, setting.brightness))
+            }
+            RgbPresetEffect::AudioVisualizer => rgb_live::render_audio_frame(
+                0.7,
+                0.65,
+                0.8,
+                setting.color,
+                setting.secondary_color,
+                setting.brightness,
+            ),
+        },
+    }
 }
 
 impl GHubApp {
@@ -99,211 +244,750 @@ impl GHubApp {
         };
         let pal = theme::palette(cx);
 
-        // Synchronise la couleur éditée avec la configuration enregistrée pour
-        // ce périphérique (au changement de périphérique ou après application).
+        // Synchronise la config éditée avec celle du périphérique courant.
         let snap_key = snap.key.clone();
         let sync_key = format!("{snap_key}:{}", self.device_idx);
         if self.rgb_setting.as_ref().map(|(key, _)| key.as_str()) != Some(sync_key.as_str()) {
-            let stored = self.config.devices.get(&snap_key).and_then(|d| d.rgb);
-            let setting = stored.unwrap_or(RgbSetting {
-                color: [0, 102, 255],
-                zone: 0,
-            });
+            let setting = self
+                .config
+                .devices
+                .get(&snap_key)
+                .and_then(|d| d.rgb)
+                .unwrap_or_default()
+                .normalized();
             self.rgb_hex_edit = model::format_rgb(setting.color);
-            self.set_input_if_changed("rgb_zone", setting.zone.to_string(), "0", window, cx);
+            self.rgb_hex2_edit = model::format_rgb(setting.secondary_color);
             self.set_input_if_changed("rgb_hex", self.rgb_hex_edit.clone(), "#0066FF", window, cx);
-            self.rgb_setting = Some((sync_key, setting));
+            self.set_input_if_changed(
+                "rgb_hex2",
+                self.rgb_hex2_edit.clone(),
+                "#A03CFF",
+                window,
+                cx,
+            );
+            let bright_entity = self.slider_entity(
+                SliderKind::RgbBrightness,
+                format!("rgb-bright:{sync_key}"),
+                0.0,
+                100.0,
+                1.0,
+                false,
+                setting.brightness as f32,
+                window,
+                cx,
+            );
+            bright_entity.update(cx, |s, cx| s.set_value(setting.brightness as f32, window, cx));
+            let speed_pct = rgb_live::speed_pct_from_period(setting.period_ms) as f32;
+            let speed_entity = self.slider_entity(
+                SliderKind::RgbSpeed,
+                format!("rgb-speed:{sync_key}"),
+                1.0,
+                100.0,
+                1.0,
+                false,
+                speed_pct,
+                window,
+                cx,
+            );
+            speed_entity.update(cx, |s, cx| s.set_value(speed_pct, window, cx));
+            self.rgb_setting = Some((sync_key.clone(), setting));
         }
-        let max_zone = snap
-            .rgb
-            .as_ref()
-            .map(|info| info.zone_count.saturating_sub(1))
-            .unwrap_or(0);
-        if let Some((_, setting)) = self.rgb_setting.as_mut() {
-            setting.zone = setting.zone.min(max_zone);
-        }
+        let Some((_, setting)) = self.rgb_setting.clone() else {
+            return div().into_any_element();
+        };
 
-        let header = v_flex()
+        // ---------- En-tête : titre + modes Préréglages | Freestyle | Animations ----------
+        let mut mode_tabs = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.panel);
+        for (idx, (mode, label)) in [
+            (RgbMode::Presets, "Préréglages"),
+            (RgbMode::Freestyle, "Freestyle"),
+            (RgbMode::Animations, "Animations"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let selected = setting.mode == *mode;
+            let mode = *mode;
+            let hover = if selected {
+                theme::accent_tint_hover()
+            } else {
+                pal.control_hover
+            };
+            mode_tabs = mode_tabs.child(
+                div()
+                    .id(("rgb-mode-tab", idx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(26.))
+                    .px(px(12.))
+                    .rounded(pal.control_radius)
+                    .bg(if selected {
+                        theme::accent_tint()
+                    } else {
+                        pal.panel
+                    })
+                    .text_body()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    })
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_rgb_mode(mode, cx)))
+                    .child(*label),
+            );
+        }
+        let header = h_flex()
             .flex_shrink_0()
             .w_full()
-            .child(self.view_title("Éclairage", pal));
+            .items_center()
+            .justify_between()
+            .child(self.view_title("Éclairage LIGHTSYNC", pal))
+            .child(mode_tabs);
 
-        // ---------- Colonne droite : état de l'éclairage ----------
-        let mut info_col = v_flex().w_full().gap_2();
-        let mut body = v_flex().w_full().gap_3();
-        match &snap.rgb {
-            None => {
-                info_col = info_col.child(muted(
-                    "Non pris en charge (RGB_EFFECTS 0x8071 absente de la table de fonctions).",
-                    pal,
-                ));
-                body = body.child(muted(
-                    "Le pilotage de la couleur est indisponible tant que le périphérique n'expose pas RGB_EFFECTS.",
-                    pal,
-                ));
-            }
+        // ---------- Barre d'outils compacte : Paramètres Windows + matériel ----------
+        let win_on = self.rgb_win_lighting.unwrap_or(false);
+        let hw_label = match &snap.rgb {
             Some(info) => {
-                info_col = info_col.child(
-                    div()
-                        .text_body()
-                        .text_color(pal.text_primary)
-                        .child(format!(
-                            "{} zone(s) d'éclairage signalée(s) par le périphérique.",
-                            info.zone_count
-                        )),
-                );
-                if info.readable {
-                    info_col = info_col.child(muted(
-                        format!(
-                            "Mode courant : {} · dernière couleur connue : {}",
-                            info.mode,
-                            info.last_color
-                                .map(model::format_rgb)
-                                .unwrap_or_else(|| "—".to_string())
-                        ),
-                        pal,
-                    ));
+                let leds = if info.led_ids.is_empty() {
+                    8
                 } else {
-                    info_col = info_col.child(muted(
-                        "Lecture de l'état RGB indisponible : seules les écritures sont tentées.",
-                        pal,
-                    ));
-                }
-                if let Some((_, setting)) = self.rgb_setting.clone() {
-                    let zone_input = self.input("rgb_zone", setting.zone.to_string(), "0", window, cx);
-                    let hex_input =
-                        self.input("rgb_hex", self.rgb_hex_edit.clone(), "#0066FF", window, cx);
-                    let swatch = rgb(
-                        ((setting.color[0] as u32) << 16)
-                            | ((setting.color[1] as u32) << 8)
-                            | setting.color[2] as u32,
-                    );
-                    body = body.child(
+                    info.led_ids.len()
+                };
+                format!("{} zone · {} LEDs", info.zone_count, leds)
+            }
+            None => "RGB absent".to_string(),
+        };
+        let toolbar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.))
+            .py(px(7.))
+            .rounded(pal.card_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.panel)
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        toggle("rgb-win-lighting", win_on)
+                            .accessibility_label("Éclairage dynamique Windows")
+                            .on_click(Self::on_switch(cx, |this, checked, _, cx| {
+                                this.toggle_windows_lighting(checked, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_body()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child("Paramètres Windows"),
+                    )
+                    .child(
+                        control_button("rgb-open-win")
+                            .ghost()
+                            .icon(icon("external-link"))
+                            .label("Ouvrir")
+                            .tooltip("Ouvrir les paramètres d'éclairage dynamique Windows")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_windows_lighting(cx)
+                            })),
+                    )
+                    .when(win_on, |this| {
+                        this.child(badge(cx, "Désactivez pour piloter LIGHTSYNC", Tone::Warning))
+                    })
+                    .child(div().w(px(1.)).h(px(18.)).bg(pal.border).mx(px(2.)))
+                    .child(
+                        control_button("rgb-toolbar-release")
+                            .ghost()
+                            .icon(icon("rotate-ccw"))
+                            .label("Firmware")
+                            .tooltip("Rend le contrôle de l'éclairage au firmware de la souris")
+                            .on_click(cx.listener(|this, _, _, cx| this.release_rgb(cx))),
+                    )
+                    .child(div().flex_1().min_w(px(8.)))
+                    .when(snap.simulated, |this| {
+                        this.child(badge(cx, "SIMULATEUR", Tone::Warning))
+                    })
+                    .child(badge(cx, hw_label, Tone::Info)),
+            );
+
+        // Sans support RGB matériel.
+        if snap.rgb.is_none() {
+            let unsupported = panel(
+                pal,
+                "Éclairage non pris en charge",
+                "lightbulb-off",
+                muted(
+                    "Ce périphérique n'expose ni RGB_EFFECTS (0x8071) ni PER_KEY_LIGHTING_V2 (0x8081).",
+                    pal,
+                ),
+            );
+            return v_flex()
+                .size_full()
+                .gap(px(10.))
+                .child(header)
+                .child(toolbar)
+                .child(unsupported)
+                .into_any_element();
+        }
+
+        // ---------- Colonne gauche : réglages du mode actif ----------
+        let hex_input = self.input("rgb_hex", self.rgb_hex_edit.clone(), "#0066FF", window, cx);
+        let hex2_input = self.input("rgb_hex2", self.rgb_hex2_edit.clone(), "#A03CFF", window, cx);
+
+        let brightness_slider_el = self
+            .rgb_brightness_slider
+            .as_ref()
+            .map(|slot| slot.entity.clone())
+            .map(|entity| {
+                v_flex()
+                    .w_full()
+                    .gap(px(3.))
+                    .child(
                         h_flex()
                             .w_full()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_body()
-                                    .text_color(pal.text_muted)
-                                    .child("Zone :"),
-                            )
-                            .child(div().w(px(64.)).child(control_input(&zone_input)))
-                            .child(
-                                div()
-                                    .text_body()
-                                    .text_color(pal.text_muted)
-                                    .child("Couleur :"),
-                            )
-                            .child(div().w(px(124.)).child(control_input(&hex_input)))
-                            .child(
-                                div()
-                                    .size(px(theme::CONTROL_H))
-                                    .flex_shrink_0()
-                                    .rounded(pal.control_radius)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .bg(swatch),
-                            )
+                            .justify_between()
+                            .child(muted("Luminosité", pal))
                             .child(
                                 div()
                                     .font_family(widgets::MONO)
-                                    .text_body()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_caption()
                                     .text_color(pal.text_primary)
-                                    .child(model::format_rgb(setting.color)),
+                                    .child(format!("{} %", setting.brightness)),
                             ),
-                    );
-                    let mut presets = h_flex()
+                    )
+                    .child(Slider::new(&entity).horizontal())
+            });
+
+        let speed_pct = rgb_live::speed_pct_from_period(setting.period_ms);
+        let speed_slider_el = self
+            .rgb_speed_slider
+            .as_ref()
+            .map(|slot| slot.entity.clone())
+            .map(|entity| {
+                v_flex()
+                    .w_full()
+                    .gap(px(3.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .child(muted("Vitesse", pal))
+                            .child(
+                                div()
+                                    .font_family(widgets::MONO)
+                                    .text_caption()
+                                    .text_color(pal.text_primary)
+                                    .child(format!(
+                                        "{} % · {:.1} s",
+                                        speed_pct,
+                                        setting.period_ms as f32 / 1000.0
+                                    )),
+                            ),
+                    )
+                    .child(Slider::new(&entity).horizontal())
+            });
+
+        let primary_color_block = |cx: &mut Context<Self>| {
+            let mut preset_row = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
+            for (index, (name, color)) in PRESETS.iter().enumerate() {
+                let color = *color;
+                preset_row = preset_row.child(
+                    color_chip(
+                        ("rgb-preset", index),
+                        *name,
+                        color,
+                        setting.color == color,
+                        pal,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_rgb_preset(color, window, cx)
+                    })),
+                );
+            }
+            v_flex()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    h_flex()
                         .w_full()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(5.));
-                    for (index, (name, color)) in PRESETS.iter().enumerate() {
-                        let color = *color;
-                        let selected = setting.color == color;
-                        presets = presets.child(
-                            color_chip(("rgb-preset", index), *name, color, selected, pal)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_rgb_preset(color, window, cx)
-                                })),
+                        .gap_2()
+                        .child(muted("Couleur", pal))
+                        .child(div().w(px(110.)).child(control_input(&hex_input)))
+                        .child(
+                            div()
+                                .size(px(theme::CONTROL_H))
+                                .flex_shrink_0()
+                                .rounded(pal.control_radius)
+                                .border_1()
+                                .border_color(pal.border)
+                                .bg(rgb(color_u32(setting.color))),
+                        )
+                        .child(
+                            div()
+                                .font_family(widgets::MONO)
+                                .text_caption()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(model::format_rgb(setting.color)),
+                        ),
+                )
+                .child(preset_row)
+        };
+
+        let secondary_color_block = |cx: &mut Context<Self>| {
+            let mut dots = h_flex().flex_wrap().items_center().gap(px(5.));
+            for (index, (_name, color)) in PRESETS.iter().enumerate() {
+                let color = *color;
+                dots = dots.child(
+                    dot_swatch(("rgb-preset2", index), color, setting.secondary_color == color, pal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_rgb_secondary_preset(color, window, cx)
+                        })),
+                );
+            }
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(muted("Secondaire", pal))
+                .child(div().w(px(102.)).child(control_input(&hex2_input)))
+                .child(
+                    div()
+                        .size(px(theme::CONTROL_H))
+                        .flex_shrink_0()
+                        .rounded(pal.control_radius)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(rgb(color_u32(setting.secondary_color))),
+                )
+                .child(dots)
+        };
+
+        let action_row = |apply_label: &'static str, cx: &mut Context<Self>| {
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .pt(px(2.))
+                .child(
+                    control_button("rgb-apply")
+                        .primary()
+                        .icon(icon("check"))
+                        .label(apply_label)
+                        .on_click(cx.listener(|this, _, window, cx| this.apply_rgb(window, cx))),
+                )
+                .child(
+                    control_button("rgb-release")
+                        .outline()
+                        .icon(icon("rotate-ccw"))
+                        .label("Rendre au firmware")
+                        .on_click(cx.listener(|this, _, _, cx| this.release_rgb(cx))),
+                )
+        };
+
+        let left_card: Div = match setting.mode {
+            RgbMode::Presets => {
+                let mut effect_chips = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
+                for (index, effect) in RgbPresetEffect::ALL.iter().enumerate() {
+                    let effect = *effect;
+                    let selected = setting.preset == effect;
+                    effect_chips = effect_chips.child(
+                        chip(("rgb-effect", index), effect.label(), selected, pal).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_rgb_preset_effect(effect, cx)
+                            }),
+                        ),
+                    );
+                }
+
+                let mut body = v_flex()
+                    .w_full()
+                    .gap(px(9.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(muted("Effet", pal))
+                            .child(effect_chips),
+                    )
+                    .child(divider(pal));
+
+                let needs_color = matches!(
+                    setting.preset,
+                    RgbPresetEffect::Fixed
+                        | RgbPresetEffect::Breathing
+                        | RgbPresetEffect::Pulsar
+                        | RgbPresetEffect::AudioVisualizer
+                );
+                let needs_secondary = setting.preset == RgbPresetEffect::AudioVisualizer;
+                let needs_brightness = setting.preset != RgbPresetEffect::Off;
+                let needs_speed = matches!(
+                    setting.preset,
+                    RgbPresetEffect::Cycle
+                        | RgbPresetEffect::Breathing
+                        | RgbPresetEffect::Wave
+                        | RgbPresetEffect::Pulsar
+                );
+                let needs_direction = setting.preset == RgbPresetEffect::Wave;
+
+                if needs_color {
+                    body = body.child(primary_color_block(cx));
+                }
+                if needs_secondary {
+                    body = body.child(secondary_color_block(cx));
+                }
+                if needs_brightness {
+                    if let Some(el) = brightness_slider_el {
+                        body = body.child(el);
+                    }
+                }
+                if needs_speed {
+                    if let Some(el) = speed_slider_el {
+                        body = body.child(el);
+                    }
+                }
+                if needs_direction {
+                    let mut dirs = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
+                    for (code, label) in DIRECTIONS {
+                        dirs = dirs.child(
+                            chip(
+                                ("rgb-dir", code as usize),
+                                label,
+                                setting.direction == code,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_rgb_direction(code, cx)
+                            })),
                         );
                     }
-                    body = body
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_1()
-                                .child(muted("Préréglages", pal))
-                                .child(presets),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    control_button("rgb-apply")
-                                        .primary()
-                                        .label("Appliquer la couleur")
-                                        .tooltip("Envoie la couleur à la zone choisie via HID++ 2.0")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.apply_rgb(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    control_button("rgb-release")
-                                        .outline()
-                                        .label("Rendre la main au firmware")
-                                        .tooltip("Relâche le contrôle logiciel de l'éclairage (SetSWControl 0) : la souris reprend ses effets internes")
-                                        .on_click(cx.listener(|this, _, _, cx| this.release_rgb(cx))),
-                                ),
-                        )
-                        .child(muted(
-                            "Le résultat de l'application s'affiche dans le journal (onglet Journal ou barre d'état).",
+                    body = body.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(muted("Direction", pal))
+                            .child(dirs),
+                    );
+                }
+                match setting.preset {
+                    RgbPresetEffect::Off => {
+                        body = body.child(muted(
+                            "Éteint toutes les zones lumineuses de la souris (mode logiciel).",
                             pal,
                         ));
+                    }
+                    RgbPresetEffect::ScreenSampler => {
+                        body = body.child(muted(
+                            "Échantillonne 8 bandes de l'écran principal en temps réel (~20 FPS).",
+                            pal,
+                        ));
+                    }
+                    RgbPresetEffect::AudioVisualizer => {
+                        body = body.child(muted(
+                            "Anime les 8 LEDs selon le niveau audio stéréo de Windows (WASAPI).",
+                            pal,
+                        ));
+                    }
+                    _ => {}
                 }
+
+                body = body.child(action_row("Appliquer", cx));
+                panel(pal, "Préréglages", "sparkles", body)
             }
+            RgbMode::Freestyle => {
+                // Bascule Sélection | Pinceau
+                let mut tool_toggle = h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(pal.control_radius)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.page);
+                for (is_brush, label, icon_name) in [
+                    (false, "Sélection", "mouse-pointer"),
+                    (true, "Pinceau", "paintbrush"),
+                ] {
+                    let active = self.rgb_freestyle_brush == is_brush;
+                    tool_toggle = tool_toggle.child(
+                        div()
+                            .id(("rgb-tool", is_brush as usize))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .h(px(24.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .text_size(px(12.))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            })
+                            .when(active, |this| this.bg(theme::accent_tint()))
+                            .cursor_pointer()
+                            .child(icon(icon_name).size_3().text_color(if active {
+                                theme::accent()
+                            } else {
+                                pal.text_muted
+                            }))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rgb_freestyle_brush = is_brush;
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                let quick_row = h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(tool_toggle)
+                    .child(
+                        chip("fs-all", "Toutes", false, pal)
+                            .on_click(cx.listener(|this, _, _, cx| this.freestyle_select_all(cx))),
+                    )
+                    .child(
+                        chip("fs-paint", "Peindre", false, pal).on_click(
+                            cx.listener(|this, _, _, cx| this.freestyle_paint_selected(cx)),
+                        ),
+                    )
+                    .child(
+                        chip("fs-grad", "Dégradé", false, pal).on_click(
+                            cx.listener(|this, _, _, cx| this.freestyle_apply_gradient(cx)),
+                        ),
+                    )
+                    .child(
+                        chip("fs-rainbow", "Arc-en-ciel", false, pal).on_click(
+                            cx.listener(|this, _, _, cx| this.freestyle_apply_rainbow(cx)),
+                        ),
+                    )
+                    .child(
+                        chip("fs-off", "Éteindre", false, pal)
+                            .on_click(cx.listener(|this, _, _, cx| this.freestyle_clear_all(cx))),
+                    );
+
+                let mut led_chips = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
+                for idx in 0..8usize {
+                    let selected = self.rgb_selected_leds[idx];
+                    let color = setting.freestyle_leds[idx];
+                    led_chips = led_chips.child(
+                        color_chip(("fs-led-chip", idx), format!("{}", idx + 1), color, selected, pal)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.freestyle_click_led(idx, cx)
+                            })),
+                    );
+                }
+
+                let mut body = v_flex()
+                    .w_full()
+                    .gap(px(9.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(muted("Outil & actions rapides", pal))
+                            .child(quick_row),
+                    )
+                    .child(divider(pal))
+                    .child(primary_color_block(cx));
+
+                if let Some(el) = brightness_slider_el {
+                    body = body.child(el);
+                }
+                body = body
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(muted("LEDs (1 à 8 — cliquez sur la souris ou ici)", pal))
+                            .child(led_chips),
+                    )
+                    .child(action_row("Appliquer Freestyle", cx));
+
+                panel(pal, "Freestyle — 8 LEDs", "paintbrush", body)
+            }
+            RgbMode::Animations => {
+                let mut anim_chips = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
+                for (index, anim) in RgbAnimationKind::ALL.iter().enumerate() {
+                    let anim = *anim;
+                    anim_chips = anim_chips.child(
+                        chip(
+                            ("rgb-anim", index),
+                            anim.label(),
+                            setting.animation == anim,
+                            pal,
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_rgb_animation(anim, cx)),
+                        ),
+                    );
+                }
+
+                let uses_colors = matches!(
+                    setting.animation,
+                    RgbAnimationKind::PulsarComet
+                        | RgbAnimationKind::DualBreathing
+                        | RgbAnimationKind::CyberSweep
+                );
+                let mut body = v_flex()
+                    .w_full()
+                    .gap(px(9.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(muted("Animation logicielle (~20 FPS)", pal))
+                            .child(anim_chips),
+                    )
+                    .child(divider(pal));
+
+                if uses_colors {
+                    body = body
+                        .child(primary_color_block(cx))
+                        .child(secondary_color_block(cx));
+                }
+                if let Some(el) = speed_slider_el {
+                    body = body.child(el);
+                }
+                if let Some(el) = brightness_slider_el {
+                    body = body.child(el);
+                }
+                body = body.child(action_row("Appliquer", cx));
+
+                panel(pal, "Animations", "wand-sparkles", body)
+            }
+        };
+
+        // ---------- Colonne droite : aperçu interactif G502 X PLUS ----------
+        let preview_leds = preview_leds_for_setting(&setting, snap.rgb.as_ref().and_then(|r| r.live_leds));
+        let is_freestyle = setting.mode == RgbMode::Freestyle;
+        let mouse = img(mouse_image())
+            .absolute()
+            .left(px(MOUSE_X))
+            .top(px(MOUSE_Y))
+            .w(px(MOUSE_W))
+            .h(px(MOUSE_H));
+
+        let mut stage = div()
+            .relative()
+            .flex_shrink_0()
+            .w(px(STAGE_W))
+            .h(px(STAGE_H))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.page)
+            .overflow_hidden()
+            .child(mouse);
+
+        for (idx, (lx, ly)) in LED_POSITIONS.iter().enumerate() {
+            let color = preview_leds[idx];
+            let selected = is_freestyle && self.rgb_selected_leds[idx];
+            let lit_hex = color_u32(color);
+            let outer_size = if selected { 22. } else { 18. };
+            let dot = div()
+                .id(("rgb-led-pin", idx))
+                .absolute()
+                .left(px(lx - outer_size / 2.))
+                .top(px(ly - outer_size / 2.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(outer_size))
+                .rounded_full()
+                .border_2()
+                .border_color(if selected {
+                    gpui::Hsla::white()
+                } else {
+                    gpui::Hsla::white().opacity(0.65)
+                })
+                .bg(rgb(lit_hex))
+                .when(is_freestyle, |this| {
+                    this.cursor_pointer().on_click(
+                        cx.listener(move |this, _, _, cx| this.freestyle_click_led(idx, cx)),
+                    )
+                });
+            stage = stage.child(dot);
         }
 
-        info_col = info_col.child(callout(
-            cx,
-            Tone::Warning,
-            "Séquence d'écriture expérimentale, reprise du comportement public de Solaar (SetSWControl puis effet de zone). Séquence acquittée par la G502 X PLUS réelle (couleur appliquée puis « Rendre la main au firmware » pour revenir à l'éclairage embarqué). Réveillez la souris avant d'appliquer si elle est en veille.",
-        ));
-        if snap.simulated {
-            info_col = info_col.child(callout(
-                cx,
-                Tone::Warning,
-                "Mode démo : la commande est envoyée au simulateur interne, aucune LED réelle n'est pilotée.",
+        let mode_summary = match setting.mode {
+            RgbMode::Presets => format!("Préréglages · {}", setting.preset.label()),
+            RgbMode::Freestyle => {
+                if self.rgb_freestyle_brush {
+                    "Freestyle · mode pinceau".to_string()
+                } else {
+                    "Freestyle · mode sélection".to_string()
+                }
+            }
+            RgbMode::Animations => format!("Animation · {}", setting.animation.label()),
+        };
+        let status_line = if setting.enabled {
+            format!("{mode_summary} · actif")
+        } else {
+            format!("{mode_summary} · firmware")
+        };
+
+        let right_card = v_flex()
+            .w(px(STAGE_W + 24.))
+            .flex_shrink_0()
+            .child(panel(
+                pal,
+                "Aperçu G502 X PLUS",
+                "mouse",
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(stage)
+                    .child(muted(status_line, pal)),
             ));
-        }
 
         let content = h_flex()
             .w_full()
             .items_start()
-            .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(panel(pal, "Couleur de zone", "palette", body)),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(panel(pal, "État de l'éclairage", "lightbulb", info_col)),
-            );
+            .gap(px(10.))
+            .child(div().flex_1().min_w_0().child(left_card))
+            .child(right_card);
 
         v_flex()
             .size_full()
-            .gap_3()
+            .gap(px(10.))
             .child(header)
+            .child(toolbar)
             .child(Self::scroll_area("scroll-lighting", content))
             .into_any_element()
     }

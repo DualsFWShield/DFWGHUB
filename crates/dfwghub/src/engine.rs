@@ -1,20 +1,26 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use logi_hid::{BatteryInfo, DeviceSnapshot};
+use logi_hid::{BatteryInfo, DeviceSnapshot, RgbZoneEffect};
 use serde::{Deserialize, Serialize};
 
 use crate::devops::{discover_devices, ManagedDevice};
-use crate::model::{self, Binding, Config, MacroDef, DEFAULT_PROFILE};
+use crate::model::{
+    self, Binding, Config, MacroDef, RgbAnimationKind, RgbMode, RgbPresetEffect, RgbSetting,
+    DEFAULT_PROFILE,
+};
 use crate::platform::{self, MouseButton};
+use crate::rgb_live;
 use crate::slots;
 
 const MAX_LOGS: usize = 400;
 /// Intervalle de relecture de la batterie (l'icône de notification est mise à jour en direct).
 const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(20);
+/// Cadence des animations RGB logicielles (~20 FPS).
+const RGB_LIVE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
@@ -144,7 +150,9 @@ pub enum Command {
     SetReportRate { device: usize, hz: u32 },
     SetSmartShift { device: usize, mode: u8, threshold: u8 },
     SetOnboard { device: usize, profile: Option<u8> },
+    #[allow(dead_code)]
     SetRgb { device: usize, zone: u8, color: [u8; 3] },
+    ApplyRgb { device: usize, setting: RgbSetting },
     ReleaseRgb { device: usize },
     ApplyProfile { device: usize, name: String },
     /// Message libre à ajouter au journal (retour d'action de l'interface).
@@ -227,6 +235,8 @@ pub fn spawn(demo: bool, mut config: Config) -> EngineHandle {
                 shared: worker_shared,
                 routing: worker_routing,
                 remap: None,
+                rgb_live: None,
+                rgb_claimed: HashSet::new(),
                 fg_blocks_injection: false,
                 done: worker_done,
             };
@@ -255,6 +265,10 @@ struct Worker {
     routing: Arc<RwLock<RoutingState>>,
     /// Session de remap universel en cours (mode hôte + espion 0x8110).
     remap: Option<RemapSession>,
+    /// Boucle d'animation RGB logicielle active (animations / écran / audio).
+    rgb_live: Option<ActiveRgbLive>,
+    /// Périphériques dont le contrôle logiciel RGB est actuellement réclamé.
+    rgb_claimed: HashSet<usize>,
     /// Application au premier plan plus élevée que DFWGHub : le remap
     /// universel reste suspendu (les boutons suivent leur action native).
     fg_blocks_injection: bool,
@@ -278,6 +292,16 @@ enum HeldAction {
     Key { vk: u16, ctrl: bool, alt: bool, shift: bool, win: bool },
     Mouse(MouseButton),
     DpiShift,
+}
+
+/// État d'une boucle d'animation RGB temps réel côté hôte.
+struct ActiveRgbLive {
+    device: usize,
+    setting: RgbSetting,
+    started: Instant,
+    smoothed: [[u8; 3]; 8],
+    audio: rgb_live::AudioMeter,
+    force_pulsar: bool,
 }
 
 /// Session de remap universel : un périphérique en mode hôte dont le mappage
@@ -338,10 +362,16 @@ impl Worker {
         self.sync_routing();
         self.rescan();
         let mut next_battery_poll = Instant::now() + BATTERY_POLL_INTERVAL;
+        let mut next_rgb_tick = Instant::now() + RGB_LIVE_INTERVAL;
         'commands: loop {
-            if Instant::now() >= next_battery_poll {
-                next_battery_poll = Instant::now() + BATTERY_POLL_INTERVAL;
+            let now = Instant::now();
+            if now >= next_battery_poll {
+                next_battery_poll = now + BATTERY_POLL_INTERVAL;
                 self.refresh_batteries();
+            }
+            if self.rgb_live.is_some() && now >= next_rgb_tick {
+                next_rgb_tick = now + RGB_LIVE_INTERVAL;
+                self.tick_rgb_live();
             }
             if self.remap.is_some() {
                 // Remap universel actif : on traite les commandes sans bloquer
@@ -357,7 +387,12 @@ impl Worker {
                     self.poll_spy(10);
                 }
             } else {
-                match rx.recv_timeout(Duration::from_millis(150)) {
+                let wait = if self.rgb_live.is_some() {
+                    Duration::from_millis(45)
+                } else {
+                    Duration::from_millis(150)
+                };
+                match rx.recv_timeout(wait) {
                     Ok(Command::Shutdown) => break,
                     Ok(command) => {
                         self.handle(command);
@@ -371,6 +406,14 @@ impl Worker {
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+            }
+        }
+        // Rendre l'éclairage RGB réclamé avant l'arrêt.
+        self.rgb_live = None;
+        let claimed: Vec<usize> = self.rgb_claimed.drain().collect();
+        for idx in claimed {
+            if let Some(dev) = self.devices.get_mut(idx) {
+                let _ = dev.ops.rgb_release();
             }
         }
         // Toujours rendre la souris avant de sortir : sans cela, un arrêt
@@ -421,12 +464,26 @@ impl Worker {
         if self.remap.is_some() {
             self.deactivate_remap("recherche de périphériques");
         }
+        self.rgb_live = None;
+        self.rgb_claimed.clear();
         {
             let mut shared = self.shared.lock().unwrap();
             shared.phase = EnginePhase::Discovering;
         }
         let mut devices = discover_devices(self.demo);
         let snapshots: Vec<DeviceSnapshot> = devices.iter_mut().map(|d| d.ops.snapshot()).collect();
+        let saved_rgb: Vec<(usize, RgbSetting)> = snapshots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, snap)| {
+                let setting = self.config.devices.get(&snap.key)?.rgb?;
+                if setting.enabled && snap.rgb.is_some() {
+                    Some((idx, setting))
+                } else {
+                    None
+                }
+            })
+            .collect();
         self.devices = devices;
         self.manual_dpi_stage.clear();
         let count = snapshots.len();
@@ -449,6 +506,9 @@ impl Worker {
             self.log(LogLevel::Ok, format!("{count} périphérique(s) simulé(s) prêt(s) (mode démo)."));
         } else {
             self.log(LogLevel::Ok, format!("{count} périphérique(s) HID++ 2.0 prêt(s)."));
+        }
+        for (idx, setting) in saved_rgb {
+            self.op_apply_rgb(idx, setting);
         }
         self.sync_remap();
     }
@@ -503,6 +563,7 @@ impl Worker {
             }
             Command::SetOnboard { device, profile } => self.op_set_onboard(device, profile),
             Command::SetRgb { device, zone, color } => self.op_set_rgb(device, zone, color),
+            Command::ApplyRgb { device, setting } => self.op_apply_rgb(device, setting),
             Command::ReleaseRgb { device } => self.op_release_rgb(device),
             Command::ApplyProfile { device, name } => {
                 self.switch_profile(&name, true);
@@ -1340,37 +1401,366 @@ impl Worker {
         self.sync_remap();
     }
 
+    fn rgb_led_ids_for(&self, device: usize) -> Vec<u8> {
+        let shared = self.shared.lock().unwrap();
+        let ids = shared
+            .snapshots
+            .get(device)
+            .and_then(|s| s.rgb.as_ref())
+            .map(|r| r.led_ids.clone())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            (1..=8).collect()
+        } else {
+            ids
+        }
+    }
+
+    fn map_leds_to_ids(ids: &[u8], frame: &[[u8; 3]; 8]) -> Vec<(u8, [u8; 3])> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| (*id, frame[i % 8]))
+            .collect()
+    }
+
     fn op_set_rgb(&mut self, device: usize, zone: u8, color: [u8; 3]) {
+        let setting = RgbSetting {
+            mode: RgbMode::Presets,
+            preset: RgbPresetEffect::Fixed,
+            color,
+            zone,
+            brightness: 100,
+            enabled: true,
+            ..RgbSetting::default()
+        };
+        self.op_apply_rgb(device, setting);
+    }
+
+    fn op_apply_rgb(&mut self, device: usize, setting: RgbSetting) {
+        let setting = setting.normalized();
+        if self.rgb_live.as_ref().is_some_and(|live| live.device == device) {
+            self.rgb_live = None;
+        }
+        let led_ids = self.rgb_led_ids_for(device);
+        let has_per_led = {
+            let shared = self.shared.lock().unwrap();
+            shared
+                .snapshots
+                .get(device)
+                .and_then(|s| s.rgb.as_ref())
+                .is_some_and(|r| !r.led_ids.is_empty())
+        };
         let Some(dev) = self.devices.get_mut(device) else {
             self.log(LogLevel::Error, format!("Périphérique {device} introuvable."));
             return;
         };
-        let result = dev.ops.rgb_set_color(zone, color);
-        match result {
-            Ok(true) => {
-                self.update_snapshot(device, |snapshot| {
-                    if let Some(rgb) = snapshot.rgb.as_mut() {
-                        rgb.mode = 1;
-                        rgb.last_color = Some(color);
+
+        match setting.mode {
+            RgbMode::Presets => {
+                let hw_effect = match setting.preset {
+                    RgbPresetEffect::Off => Some(RgbZoneEffect::Off),
+                    RgbPresetEffect::Fixed => Some(RgbZoneEffect::Fixed {
+                        color: setting.color,
+                        brightness: setting.brightness,
+                    }),
+                    RgbPresetEffect::Cycle => Some(RgbZoneEffect::Cycle {
+                        period_ms: setting.period_ms,
+                        brightness: setting.brightness,
+                    }),
+                    RgbPresetEffect::Breathing => Some(RgbZoneEffect::Breathing {
+                        color: setting.color,
+                        period_ms: setting.period_ms,
+                        brightness: setting.brightness,
+                    }),
+                    RgbPresetEffect::Wave => Some(RgbZoneEffect::Wave {
+                        period_ms: setting.period_ms,
+                        brightness: setting.brightness,
+                        direction: setting.direction,
+                    }),
+                    RgbPresetEffect::Pulsar => Some(RgbZoneEffect::Ripple {
+                        color: setting.color,
+                        period_ms: setting.period_ms,
+                    }),
+                    RgbPresetEffect::ScreenSampler | RgbPresetEffect::AudioVisualizer => None,
+                };
+                if let Some(effect) = hw_effect {
+                    match dev.ops.rgb_set_effect(setting.zone, effect) {
+                        Ok(true) => {
+                            self.rgb_claimed.insert(device);
+                            let last_color = match setting.preset {
+                                RgbPresetEffect::Off => Some([0, 0, 0]),
+                                RgbPresetEffect::Fixed
+                                | RgbPresetEffect::Breathing
+                                | RgbPresetEffect::Pulsar => {
+                                    Some(rgb_live::apply_brightness(setting.color, setting.brightness))
+                                }
+                                _ => None,
+                            };
+                            self.update_snapshot(device, |snapshot| {
+                                if let Some(rgb) = snapshot.rgb.as_mut() {
+                                    rgb.mode = 1;
+                                    rgb.last_color = last_color;
+                                    rgb.live_leds = None;
+                                }
+                            });
+                            self.log(
+                                LogLevel::Ok,
+                                format!(
+                                    "Éclairage : {} ({} %).",
+                                    setting.preset.label(),
+                                    setting.brightness
+                                ),
+                            );
+                        }
+                        Ok(false) => {
+                            if setting.preset == RgbPresetEffect::Pulsar && has_per_led {
+                                if let Ok(true) = dev.ops.rgb_prepare_per_led() {
+                                    let initial = rgb_live::render_animation_frame(
+                                        RgbAnimationKind::PulsarComet,
+                                        0.0,
+                                        setting.period_ms,
+                                        setting.color,
+                                        setting.secondary_color,
+                                        setting.brightness,
+                                    );
+                                    let pairs = Self::map_leds_to_ids(&led_ids, &initial);
+                                    let _ = dev.ops.rgb_set_per_led_frame(&pairs, true);
+                                    self.rgb_claimed.insert(device);
+                                    self.update_snapshot(device, |snapshot| {
+                                        if let Some(rgb) = snapshot.rgb.as_mut() {
+                                            rgb.mode = 1;
+                                            rgb.live_leds = Some(initial);
+                                        }
+                                    });
+                                    self.rgb_live = Some(ActiveRgbLive {
+                                        device,
+                                        setting,
+                                        started: Instant::now(),
+                                        smoothed: initial,
+                                        audio: rgb_live::AudioMeter::default(),
+                                        force_pulsar: true,
+                                    });
+                                    self.log(
+                                        LogLevel::Ok,
+                                        "Éclairage : Pointe Pulsar (animation logicielle).",
+                                    );
+                                    return;
+                                }
+                            }
+                            self.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "Effet « {} » non exposé par la zone {}.",
+                                    setting.preset.label(),
+                                    setting.zone
+                                ),
+                            );
+                        }
+                        Err(err) => self.log(LogLevel::Error, format!("Éclairage : {err}")),
                     }
-                });
-                self.log(
-                    LogLevel::Ok,
-                    format!(
-                        "Éclairage (expérimental) : zone {zone} → {}.",
-                        model::format_rgb(color)
+                    return;
+                }
+                // Effet logiciel (ScreenSampler / AudioVisualizer)
+                let initial = if setting.preset == RgbPresetEffect::ScreenSampler {
+                    rgb_live::sample_screen_8()
+                        .map(|frame| frame.map(|c| rgb_live::apply_brightness(c, setting.brightness)))
+                        .unwrap_or([[0, 0, 0]; 8])
+                } else {
+                    rgb_live::render_audio_frame(
+                        0.0,
+                        0.0,
+                        0.0,
+                        setting.color,
+                        setting.secondary_color,
+                        setting.brightness,
+                    )
+                };
+                match dev.ops.rgb_prepare_per_led() {
+                    Ok(true) => {
+                        let pairs = Self::map_leds_to_ids(&led_ids, &initial);
+                        let _ = dev.ops.rgb_set_per_led_frame(&pairs, true);
+                        self.rgb_claimed.insert(device);
+                        self.update_snapshot(device, |snapshot| {
+                            if let Some(rgb) = snapshot.rgb.as_mut() {
+                                rgb.mode = 1;
+                                rgb.live_leds = Some(initial);
+                            }
+                        });
+                        self.rgb_live = Some(ActiveRgbLive {
+                            device,
+                            setting,
+                            started: Instant::now(),
+                            smoothed: initial,
+                            audio: rgb_live::AudioMeter::default(),
+                            force_pulsar: false,
+                        });
+                        self.log(
+                            LogLevel::Ok,
+                            format!("Éclairage : {} actif.", setting.preset.label()),
+                        );
+                    }
+                    Ok(false) => self.log(
+                        LogLevel::Warn,
+                        "Ce périphérique n'expose pas la fonction RGB_EFFECTS (0x8071) / 0x8081.",
                     ),
-                );
+                    Err(err) => self.log(LogLevel::Error, format!("Éclairage : {err}")),
+                }
             }
-            Ok(false) => self.log(
-                LogLevel::Warn,
-                "Ce périphérique n'expose pas la fonction RGB_EFFECTS (0x8071).",
-            ),
-            Err(err) => self.log(LogLevel::Error, format!("Éclairage : {err}")),
+            RgbMode::Freestyle => {
+                let scaled = setting
+                    .freestyle_leds
+                    .map(|c| rgb_live::apply_brightness(c, setting.brightness));
+                let pairs = Self::map_leds_to_ids(&led_ids, &scaled);
+                match dev.ops.rgb_prepare_per_led() {
+                    Ok(true) => match dev.ops.rgb_set_per_led_frame(&pairs, true) {
+                        Ok(true) => {
+                            self.rgb_claimed.insert(device);
+                            self.update_snapshot(device, |snapshot| {
+                                if let Some(rgb) = snapshot.rgb.as_mut() {
+                                    rgb.mode = 1;
+                                    rgb.last_color = Some(scaled[0]);
+                                    rgb.live_leds = Some(scaled);
+                                }
+                            });
+                            self.log(
+                                LogLevel::Ok,
+                                format!("Éclairage : Freestyle ({} LEDs).", pairs.len()),
+                            );
+                        }
+                        Ok(false) => self.log(
+                            LogLevel::Warn,
+                            "Ce périphérique n'accepte pas l'écriture LED par LED (0x8081).",
+                        ),
+                        Err(err) => self.log(LogLevel::Error, format!("Éclairage : {err}")),
+                    },
+                    Ok(false) => self.log(
+                        LogLevel::Warn,
+                        "Ce périphérique n'expose pas la fonction RGB_EFFECTS (0x8071) / 0x8081.",
+                    ),
+                    Err(err) => self.log(LogLevel::Error, format!("Éclairage : {err}")),
+                }
+            }
+            RgbMode::Animations => {
+                let initial = rgb_live::render_animation_frame(
+                    setting.animation,
+                    0.0,
+                    setting.period_ms,
+                    setting.color,
+                    setting.secondary_color,
+                    setting.brightness,
+                );
+                let pairs = Self::map_leds_to_ids(&led_ids, &initial);
+                match dev.ops.rgb_prepare_per_led() {
+                    Ok(true) => {
+                        let _ = dev.ops.rgb_set_per_led_frame(&pairs, true);
+                        self.rgb_claimed.insert(device);
+                        self.update_snapshot(device, |snapshot| {
+                            if let Some(rgb) = snapshot.rgb.as_mut() {
+                                rgb.mode = 1;
+                                rgb.last_color = Some(initial[0]);
+                                rgb.live_leds = Some(initial);
+                            }
+                        });
+                        self.rgb_live = Some(ActiveRgbLive {
+                            device,
+                            setting,
+                            started: Instant::now(),
+                            smoothed: initial,
+                            audio: rgb_live::AudioMeter::default(),
+                            force_pulsar: false,
+                        });
+                        self.log(
+                            LogLevel::Ok,
+                            format!("Éclairage : animation « {} ».", setting.animation.label()),
+                        );
+                    }
+                    Ok(false) => self.log(
+                        LogLevel::Warn,
+                        "Ce périphérique n'expose pas la fonction RGB_EFFECTS (0x8071) / 0x8081.",
+                    ),
+                    Err(err) => self.log(LogLevel::Error, format!("Éclairage : {err}")),
+                }
+            }
         }
     }
 
+    fn tick_rgb_live(&mut self) {
+        let Some(mut live) = self.rgb_live.take() else {
+            return;
+        };
+        let elapsed = live.started.elapsed().as_secs_f32();
+        let (target, alpha) = if live.force_pulsar {
+            (
+                rgb_live::render_animation_frame(
+                    RgbAnimationKind::PulsarComet,
+                    elapsed,
+                    live.setting.period_ms,
+                    live.setting.color,
+                    live.setting.secondary_color,
+                    live.setting.brightness,
+                ),
+                1.0,
+            )
+        } else if live.setting.mode == RgbMode::Animations {
+            (
+                rgb_live::render_animation_frame(
+                    live.setting.animation,
+                    elapsed,
+                    live.setting.period_ms,
+                    live.setting.color,
+                    live.setting.secondary_color,
+                    live.setting.brightness,
+                ),
+                1.0,
+            )
+        } else if live.setting.preset == RgbPresetEffect::ScreenSampler {
+            let sampled = rgb_live::sample_screen_8()
+                .map(|frame| frame.map(|c| rgb_live::apply_brightness(c, live.setting.brightness)))
+                .unwrap_or(live.smoothed);
+            (sampled, 0.35)
+        } else {
+            let (peak, left, right) = live.audio.sample();
+            (
+                rgb_live::render_audio_frame(
+                    peak,
+                    left,
+                    right,
+                    live.setting.color,
+                    live.setting.secondary_color,
+                    live.setting.brightness,
+                ),
+                0.45,
+            )
+        };
+        let next = if alpha >= 1.0 {
+            target
+        } else {
+            rgb_live::blend_leds(live.smoothed, target, alpha)
+        };
+        if next != live.smoothed {
+            live.smoothed = next;
+            let led_ids = self.rgb_led_ids_for(live.device);
+            let pairs = Self::map_leds_to_ids(&led_ids, &next);
+            if let Some(dev) = self.devices.get_mut(live.device) {
+                let _ = dev.ops.rgb_set_per_led_frame(&pairs, false);
+            }
+            self.update_snapshot(live.device, |snapshot| {
+                if let Some(rgb) = snapshot.rgb.as_mut() {
+                    rgb.live_leds = Some(next);
+                }
+            });
+        }
+        self.rgb_live = Some(live);
+    }
+
     fn op_release_rgb(&mut self, device: usize) {
+        if self.rgb_live.as_ref().is_some_and(|live| live.device == device) {
+            self.rgb_live = None;
+        }
+        self.rgb_claimed.remove(&device);
         let Some(dev) = self.devices.get_mut(device) else {
             self.log(LogLevel::Error, format!("Périphérique {device} introuvable."));
             return;
@@ -1382,6 +1772,7 @@ impl Worker {
                     if let Some(rgb) = snapshot.rgb.as_mut() {
                         rgb.mode = 0;
                         rgb.last_color = None;
+                        rgb.live_leds = None;
                     }
                 });
                 self.log(LogLevel::Ok, "Éclairage rendu au firmware.");
@@ -1486,6 +1877,66 @@ mod tests {
         handle.send(Command::ReleaseRgb { device: 0 });
         assert!(wait_until(&handle, Duration::from_secs(5), |s| {
             s.snapshots[0].rgb.as_ref().and_then(|r| r.last_color).is_none()
+        }));
+
+        // Wave (hardware)
+        let wave = RgbSetting {
+            mode: RgbMode::Presets,
+            preset: RgbPresetEffect::Wave,
+            brightness: 80,
+            period_ms: 4000,
+            direction: 1,
+            enabled: true,
+            ..RgbSetting::default()
+        };
+        handle.send(Command::ApplyRgb { device: 0, setting: wave });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0].rgb.as_ref().map(|r| r.mode) == Some(1)
+        }));
+
+        // Freestyle (8 LEDs)
+        let leds = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+            [0, 255, 255],
+            [255, 0, 255],
+            [255, 255, 255],
+            [10, 20, 30],
+        ];
+        let freestyle = RgbSetting {
+            mode: RgbMode::Freestyle,
+            freestyle_leds: leds,
+            brightness: 100,
+            enabled: true,
+            ..RgbSetting::default()
+        };
+        handle.send(Command::ApplyRgb { device: 0, setting: freestyle });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0].rgb.as_ref().and_then(|r| r.live_leds) == Some(leds)
+        }));
+
+        // Animations (live loop updates snapshot)
+        let anim = RgbSetting {
+            mode: RgbMode::Animations,
+            animation: RgbAnimationKind::RainbowWave,
+            brightness: 100,
+            period_ms: 2000,
+            enabled: true,
+            ..RgbSetting::default()
+        };
+        handle.send(Command::ApplyRgb { device: 0, setting: anim });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0]
+                .rgb
+                .as_ref()
+                .and_then(|r| r.live_leds)
+                .is_some_and(|frame| frame != leds)
+        }));
+        handle.send(Command::ReleaseRgb { device: 0 });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0].rgb.as_ref().and_then(|r| r.live_leds).is_none()
         }));
     }
 

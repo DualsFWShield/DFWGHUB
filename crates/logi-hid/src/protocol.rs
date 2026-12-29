@@ -34,6 +34,8 @@ pub mod feature_id {
     pub const EXTENDED_REPORT_RATE: u16 = 0x8061;
     pub const COLOR_LED_EFFECTS: u16 = 0x8070;
     pub const RGB_EFFECTS: u16 = 0x8071;
+    pub const PER_KEY_LIGHTING: u16 = 0x8080;
+    pub const PER_KEY_LIGHTING_V2: u16 = 0x8081;
     pub const ONBOARD_PROFILES: u16 = 0x8100;
     /// 0x8110 : espion de boutons (mappage des emplacements ↔ boutons HID).
     pub const MOUSE_BUTTON_SPY: u16 = 0x8110;

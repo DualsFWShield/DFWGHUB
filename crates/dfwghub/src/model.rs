@@ -201,11 +201,173 @@ impl Profile {
     }
 }
 
+fn default_rgb_color() -> [u8; 3] {
+    [0, 102, 255]
+}
+
+fn default_rgb_secondary_color() -> [u8; 3] {
+    [160, 60, 255]
+}
+
+fn default_rgb_brightness() -> u8 {
+    100
+}
+
+fn default_rgb_period_ms() -> u16 {
+    5000
+}
+
+fn default_rgb_direction() -> u8 {
+    1
+}
+
+fn default_freestyle_leds() -> [[u8; 3]; 8] {
+    [[0, 229, 255]; 8]
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RgbMode {
+    #[default]
+    Presets,
+    Freestyle,
+    Animations,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RgbPresetEffect {
+    Off,
+    #[default]
+    Fixed,
+    Cycle,
+    Breathing,
+    Wave,
+    Pulsar,
+    ScreenSampler,
+    AudioVisualizer,
+}
+
+impl RgbPresetEffect {
+    pub const ALL: [RgbPresetEffect; 8] = [
+        RgbPresetEffect::Off,
+        RgbPresetEffect::Fixed,
+        RgbPresetEffect::Cycle,
+        RgbPresetEffect::Breathing,
+        RgbPresetEffect::Wave,
+        RgbPresetEffect::Pulsar,
+        RgbPresetEffect::ScreenSampler,
+        RgbPresetEffect::AudioVisualizer,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RgbPresetEffect::Off => "Désactivé",
+            RgbPresetEffect::Fixed => "Fixe",
+            RgbPresetEffect::Cycle => "Cycle",
+            RgbPresetEffect::Breathing => "Pulsation",
+            RgbPresetEffect::Wave => "Vague de couleur",
+            RgbPresetEffect::Pulsar => "Pointe Pulsar",
+            RgbPresetEffect::ScreenSampler => "Échantillonneur d'écran",
+            RgbPresetEffect::AudioVisualizer => "Visualiseur audio",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RgbAnimationKind {
+    #[default]
+    RainbowWave,
+    PulsarComet,
+    DualBreathing,
+    OceanFlow,
+    FireGlow,
+    CyberSweep,
+}
+
+impl RgbAnimationKind {
+    pub const ALL: [RgbAnimationKind; 6] = [
+        RgbAnimationKind::RainbowWave,
+        RgbAnimationKind::PulsarComet,
+        RgbAnimationKind::DualBreathing,
+        RgbAnimationKind::OceanFlow,
+        RgbAnimationKind::FireGlow,
+        RgbAnimationKind::CyberSweep,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RgbAnimationKind::RainbowWave => "Vague arc-en-ciel",
+            RgbAnimationKind::PulsarComet => "Comète Pulsar",
+            RgbAnimationKind::DualBreathing => "Respiration duo",
+            RgbAnimationKind::OceanFlow => "Flux Océan",
+            RgbAnimationKind::FireGlow => "Braise",
+            RgbAnimationKind::CyberSweep => "Balayage Cyber",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RgbSetting {
+    #[serde(default)]
+    pub mode: RgbMode,
+    #[serde(default)]
+    pub preset: RgbPresetEffect,
+    #[serde(default)]
+    pub animation: RgbAnimationKind,
+    #[serde(default = "default_rgb_color")]
     pub color: [u8; 3],
+    #[serde(default = "default_rgb_secondary_color")]
+    pub secondary_color: [u8; 3],
     #[serde(default)]
     pub zone: u8,
+    #[serde(default = "default_rgb_brightness")]
+    pub brightness: u8,
+    #[serde(default = "default_rgb_period_ms")]
+    pub period_ms: u16,
+    #[serde(default = "default_rgb_direction")]
+    pub direction: u8,
+    #[serde(default = "default_freestyle_leds")]
+    pub freestyle_leds: [[u8; 3]; 8],
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl Default for RgbSetting {
+    fn default() -> Self {
+        Self {
+            mode: RgbMode::Presets,
+            preset: RgbPresetEffect::Fixed,
+            animation: RgbAnimationKind::RainbowWave,
+            color: default_rgb_color(),
+            secondary_color: default_rgb_secondary_color(),
+            zone: 0,
+            brightness: default_rgb_brightness(),
+            period_ms: default_rgb_period_ms(),
+            direction: default_rgb_direction(),
+            freestyle_leds: default_freestyle_leds(),
+            enabled: false,
+        }
+    }
+}
+
+impl RgbSetting {
+    pub fn normalized(mut self) -> Self {
+        self.brightness = self.brightness.min(100);
+        self.period_ms = self.period_ms.clamp(1000, 15_000);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn needs_live_loop(&self) -> bool {
+        matches!(self.mode, RgbMode::Animations)
+            || (matches!(self.mode, RgbMode::Presets)
+                && matches!(
+                    self.preset,
+                    RgbPresetEffect::ScreenSampler | RgbPresetEffect::AudioVisualizer
+                ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -728,6 +890,16 @@ mod tests {
         assert_eq!(parse_rgb("#00AAff"), Some([0, 0xAA, 0xFF]));
         assert_eq!(format_rgb([0, 0xAA, 0xFF]), "#00AAFF");
         assert_eq!(parse_rgb("bleu"), None);
+
+        let legacy: RgbSetting = serde_json::from_str(r#"{"color":[0,102,255],"zone":0}"#).unwrap();
+        assert_eq!(legacy.color, [0, 102, 255]);
+        assert_eq!(legacy.zone, 0);
+        assert_eq!(legacy.mode, RgbMode::Presets);
+        assert_eq!(legacy.preset, RgbPresetEffect::Fixed);
+        assert_eq!(legacy.brightness, 100);
+        assert_eq!(legacy.period_ms, 5000);
+        assert_eq!(legacy.freestyle_leds, [[0, 229, 255]; 8]);
+        assert!(!legacy.enabled);
     }
 
     #[test]

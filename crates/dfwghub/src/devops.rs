@@ -1,6 +1,6 @@
 use logi_hid::{
     BatteryInfo, Device, DeviceDescriptor, DeviceSnapshot, DpiInfo, OnboardInfo, ReportRateInfo,
-    Result, SmartShiftInfo, Transport,
+    Result, RgbZoneEffect, SmartShiftInfo, Transport,
 };
 
 /// Opérations exposées par un périphérique, réel ou simulé.
@@ -16,6 +16,9 @@ pub trait DeviceOps: Send {
     fn set_smart_shift(&mut self, mode: u8, threshold: u8) -> Result<Option<SmartShiftInfo>>;
     fn set_onboard_mode(&mut self, profile: Option<u8>) -> Result<Option<OnboardInfo>>;
     fn rgb_set_color(&mut self, zone: u8, rgb: [u8; 3]) -> Result<bool>;
+    fn rgb_set_effect(&mut self, zone: u8, effect: RgbZoneEffect) -> Result<bool>;
+    fn rgb_prepare_per_led(&mut self) -> Result<bool>;
+    fn rgb_set_per_led_frame(&mut self, leds: &[(u8, [u8; 3])], settle: bool) -> Result<bool>;
     fn rgb_release(&mut self) -> Result<bool>;
     /// Index de la fonction « espion de boutons » (0x8110), s'il existe.
     fn spy_index(&mut self) -> Result<Option<u8>>;
@@ -68,6 +71,18 @@ impl<T: Transport + Send> DeviceOps for Device<T> {
 
     fn rgb_set_color(&mut self, zone: u8, rgb: [u8; 3]) -> Result<bool> {
         Device::rgb_set_color(self, zone, rgb)
+    }
+
+    fn rgb_set_effect(&mut self, zone: u8, effect: RgbZoneEffect) -> Result<bool> {
+        Device::rgb_set_effect(self, zone, effect)
+    }
+
+    fn rgb_prepare_per_led(&mut self) -> Result<bool> {
+        Device::rgb_prepare_per_led(self)
+    }
+
+    fn rgb_set_per_led_frame(&mut self, leds: &[(u8, [u8; 3])], settle: bool) -> Result<bool> {
+        Device::rgb_set_per_led_frame(self, leds, settle)
     }
 
     fn rgb_release(&mut self) -> Result<bool> {

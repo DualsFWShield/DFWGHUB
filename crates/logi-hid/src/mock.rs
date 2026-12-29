@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::client::Client;
 use crate::device::{Connection, Device, DeviceDescriptor};
@@ -8,7 +8,7 @@ use crate::transport::Transport;
 
 const SIM_NAME: &str = "G502 X PLUS (Simulated)";
 const SIM_PID: u16 = 0xC099;
-const SIM_FEATURE_COUNT: u8 = 11;
+const SIM_FEATURE_COUNT: u8 = 12;
 
 struct SimButton {
     cid: u16,
@@ -35,6 +35,8 @@ pub struct SimulatedDevice {
     sent_requests: u64,
     pub sw_control: bool,
     pub rgb_color: Option<[u8; 3]>,
+    pub rgb_effect_id: Option<u16>,
+    pub per_led_colors: BTreeMap<u8, [u8; 3]>,
     /// Espion de boutons (0x8110) : état et mappage simulés.
     spy_running: bool,
     pub spy_mapping: [u8; 16],
@@ -87,6 +89,8 @@ impl SimulatedDevice {
             sent_requests: 0,
             sw_control: false,
             rgb_color: Some([0x00, 0x66, 0xFF]),
+            rgb_effect_id: Some(0x0001),
+            per_led_colors: BTreeMap::new(),
             spy_running: false,
             spy_mapping: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0, 0],
             spy_events: VecDeque::new(),
@@ -111,6 +115,7 @@ impl SimulatedDevice {
             9 => Some(feature_id::ONBOARD_PROFILES),
             10 => Some(feature_id::RGB_EFFECTS),
             11 => Some(feature_id::MOUSE_BUTTON_SPY),
+            12 => Some(feature_id::PER_KEY_LIGHTING_V2),
             _ => None,
         }
     }
@@ -133,6 +138,7 @@ impl SimulatedDevice {
             feature_id::ONBOARD_PROFILES => (0x00, 0x05),
             feature_id::RGB_EFFECTS => (0x00, 0x03),
             feature_id::MOUSE_BUTTON_SPY => (0x00, 0x00),
+            feature_id::PER_KEY_LIGHTING_V2 => (0x00, 0x00),
             _ => (0x00, 0x00),
         }
     }
@@ -192,6 +198,7 @@ impl SimulatedDevice {
             feature_id::ONBOARD_PROFILES => self.handle_onboard(request, function, params),
             feature_id::RGB_EFFECTS => self.handle_rgb(request, function, params),
             feature_id::MOUSE_BUTTON_SPY => self.handle_spy(request, function, params),
+            feature_id::PER_KEY_LIGHTING_V2 => self.handle_per_key(request, function, params),
             _ => self.push_error(request, feature_index, function, 0x09),
         }
     }
@@ -463,46 +470,41 @@ impl SimulatedDevice {
     }
 
     fn handle_rgb(&mut self, request: &[u8], function: u8, params: &[u8]) {
+        const EFFECTS: [(u16, u16); 6] = [
+            (0x0000, 0),      // Off
+            (0x0001, 0),      // Static
+            (0x000A, 5000),   // Breathe
+            (0x0015, 5000),   // Cycle
+            (0x0016, 5000),   // Wave
+            (0x0017, 20),     // Ripple
+        ];
         match function {
             0 => {
                 let zone = params.first().copied().unwrap_or(0);
                 let selector = params.get(1).copied().unwrap_or(0xFF);
                 if zone == 0xFF {
-                    // Zone count, capability bits (bit 0 = readable).
-                    self.push_reply(request, 10, function, &[0xFF, 0xFF, 0x01, 0x00, 0x01]);
+                    // [0xFF, 0xFF, zone_count, 0, 0, caps_hi, caps_lo] (bit 0 = readable)
+                    self.push_reply(request, 10, function, &[0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x01]);
                 } else if selector == 0xFF {
-                    // Informations de zone : [zone, 0, emplacement, nb_effets].
-                    self.push_reply(request, 10, function, &[zone, 0, 0x00, 0x01, 0x04, 0x01]);
+                    // [zone, 0, location_hi, location_lo, effect_count]
+                    self.push_reply(request, 10, function, &[zone, 0, 0x00, 0x01, EFFECTS.len() as u8]);
                 } else {
-                    // Informations d'effet : [zone, index, ID_hi, ID_lo, caps, période].
-                    let id: u16 = match selector {
-                        0 => 0x0000,
-                        1 => 0x0001, // Static
-                        2 => 0x000A,
-                        3 => 0x0003,
-                        _ => 0xFFFF,
-                    };
-                    if id == 0xFFFF {
+                    let Some(&(id, period)) = EFFECTS.get(selector as usize) else {
                         self.push_error(request, 10, function, 0x02);
                         return;
-                    }
-                    let period: u16 = match selector {
-                        2 => 0x001E,
-                        3 => 0x03E0,
-                        _ => 0,
                     };
                     let idb = id.to_be_bytes();
                     let pb = period.to_be_bytes();
-                    self.push_reply(request, 10, function, &[zone, selector, idb[0], idb[1], 0x00, 0x00, pb[0], pb[1]]);
+                    self.push_reply(
+                        request,
+                        10,
+                        function,
+                        &[zone, selector, idb[0], idb[1], 0x00, 0x00, pb[0], pb[1]],
+                    );
                 }
             }
             1 => {
-                // Zone effect write: [zone, effect, R, G, B, ..., suffixe 0x01].
                 let zone = params.first().copied().unwrap_or(0);
-                if zone != 0 {
-                    self.push_error(request, 10, function, 0x03);
-                    return;
-                }
                 if params.len() < 13 || params[12] != 0x01 {
                     self.push_error(request, 10, function, 0x02);
                     return;
@@ -511,11 +513,26 @@ impl SimulatedDevice {
                     self.push_error(request, 10, function, 0x08);
                     return;
                 }
-                if params[1] != 0x01 {
-                    self.push_error(request, 10, function, 0x02);
+                if zone == 0xFF {
+                    // Artanis per-LED prep handshake
+                    self.rgb_effect_id = None;
+                    self.push_reply(request, 10, function, &[zone]);
                     return;
                 }
-                self.rgb_color = Some([params[2], params[3], params[4]]);
+                if zone != 0 {
+                    self.push_error(request, 10, function, 0x03);
+                    return;
+                }
+                let Some(&(id, _)) = EFFECTS.get(params[1] as usize) else {
+                    self.push_error(request, 10, function, 0x02);
+                    return;
+                };
+                self.rgb_effect_id = Some(id);
+                if matches!(id, 0x0001 | 0x000A | 0x0017) {
+                    self.rgb_color = Some([params[2], params[3], params[4]]);
+                } else if id == 0x0000 {
+                    self.rgb_color = Some([0, 0, 0]);
+                }
                 self.push_reply(request, 10, function, &[zone]);
             }
             5 => {
@@ -529,6 +546,34 @@ impl SimulatedDevice {
                 self.push_reply(request, 10, function, &[if self.sw_control { 0x01 } else { 0x00 }]);
             }
             _ => self.push_error(request, 10, function, 0x09),
+        }
+    }
+
+    fn handle_per_key(&mut self, request: &[u8], function: u8, params: &[u8]) {
+        match function {
+            0 => {
+                let page = params.get(1).copied().unwrap_or(0);
+                let mut data = [0u8; 16];
+                data[1] = page;
+                if page == 0 {
+                    // Bits 1..=8 set -> 8 addressable LEDs (1..=8)
+                    data[2] = 0xFE;
+                    data[3] = 0x01;
+                }
+                self.push_reply(request, 12, function, &data);
+            }
+            1 => {
+                for chunk in params.chunks_exact(4) {
+                    if chunk[0] != 0 {
+                        self.per_led_colors.insert(chunk[0], [chunk[1], chunk[2], chunk[3]]);
+                    }
+                }
+                self.push_reply(request, 12, function, &[0x00]);
+            }
+            5 | 6 | 7 => {
+                self.push_reply(request, 12, function, &[0x00]);
+            }
+            _ => self.push_error(request, 12, function, 0x09),
         }
     }
 
@@ -696,10 +741,65 @@ mod tests {
         let info = device.rgb_info().unwrap().unwrap();
         assert_eq!(info.zone_count, 1);
         assert!(info.readable);
+        assert_eq!(info.zones.len(), 1);
+        assert_eq!(info.zones[0].effects.len(), 6);
+        assert_eq!(info.led_ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(device.rgb_set_color(0, [10, 20, 30]).unwrap());
         assert_eq!(device.client.transport().rgb_color, Some([10, 20, 30]));
         assert!(device.rgb_release().unwrap());
         assert!(!device.client.transport().sw_control);
+    }
+
+    #[test]
+    fn simulated_rgb_effects_and_per_led_frame() {
+        use crate::features::RgbZoneEffect;
+        let mut device = simulated_device();
+        assert!(device.rgb_set_effect(0, RgbZoneEffect::Off).unwrap());
+        assert_eq!(device.client.transport().rgb_effect_id, Some(0x0000));
+        assert!(
+            device
+                .rgb_set_effect(0, RgbZoneEffect::Fixed { color: [100, 150, 200], brightness: 50 })
+                .unwrap()
+        );
+        assert_eq!(device.client.transport().rgb_effect_id, Some(0x0001));
+        assert_eq!(device.client.transport().rgb_color, Some([50, 75, 100]));
+        assert!(
+            device
+                .rgb_set_effect(0, RgbZoneEffect::Cycle { period_ms: 4000, brightness: 80 })
+                .unwrap()
+        );
+        assert_eq!(device.client.transport().rgb_effect_id, Some(0x0015));
+        assert!(
+            device
+                .rgb_set_effect(
+                    0,
+                    RgbZoneEffect::Breathing { color: [10, 20, 30], period_ms: 3000, brightness: 90 }
+                )
+                .unwrap()
+        );
+        assert_eq!(device.client.transport().rgb_effect_id, Some(0x000A));
+        assert!(
+            device
+                .rgb_set_effect(
+                    0,
+                    RgbZoneEffect::Wave { period_ms: 5000, brightness: 100, direction: 1 }
+                )
+                .unwrap()
+        );
+        assert_eq!(device.client.transport().rgb_effect_id, Some(0x0016));
+        assert!(
+            device
+                .rgb_set_effect(0, RgbZoneEffect::Ripple { color: [255, 0, 128], period_ms: 2500 })
+                .unwrap()
+        );
+        assert_eq!(device.client.transport().rgb_effect_id, Some(0x0017));
+
+        assert!(device.rgb_prepare_per_led().unwrap());
+        let leds: Vec<(u8, [u8; 3])> = (1..=8).map(|id| (id, [id * 20, 100, 255 - id * 20])).collect();
+        assert!(device.rgb_set_per_led_frame(&leds, true).unwrap());
+        for (id, color) in leds {
+            assert_eq!(device.client.transport().per_led_colors.get(&id), Some(&color));
+        }
     }
 
     #[test]
