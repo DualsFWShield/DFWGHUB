@@ -10,7 +10,8 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 
 use super::theme::{self, Typography as _};
 use super::widgets::{
-    self, Tone, callout, control_button, control_input, icon, kv_row, muted, panel, progress_bar,
+    self, Tone, badge, callout, control_button, control_input, icon, kv_row, muted, panel,
+    panel_header, progress_bar,
 };
 use super::GHubApp;
 use crate::update::{self, UpdateStatus};
@@ -150,12 +151,18 @@ impl GHubApp {
                     .text_caption()
                     .child(repo_effective.clone().unwrap_or_else(|| "non configuré".to_string())),
             ));
-        let mut version_panel = panel(pal, "Version installée", "info", version_content);
+        let mut version_panel = panel_header(
+            pal,
+            "Version installée",
+            "info",
+            Some(badge(cx, update::version_label(), Tone::Accent).into_any_element()),
+            version_content,
+        );
         if update::BUILD_ID.is_empty() {
             version_panel = version_panel.child(callout(
                 cx,
                 Tone::Info,
-                "Build local (compilé hors CI) : seule la version est comparée à l'étiquette de la release. Les builds publiés par la CI portent un identifiant « 0.1.0-build.N » qui permet de détecter chaque nouvelle publication.",
+                "Build local (hors CI) : comparaison par numéro de version uniquement.",
             ));
         }
 
@@ -169,7 +176,7 @@ impl GHubApp {
                 div()
                     .text_body()
                     .text_color(pal.text_primary)
-                    .child("Dépôt GitHub qui publie les releases de DFWGHub (installateur et exécutable portable). L'application interroge sa dernière release ; « Installer » télécharge l'exécutable portable et remplace la version en cours."),
+                    .child("Dépôt GitHub des releases (binaire portable et installateur)."),
             )
             .child(
                 h_flex()
@@ -194,7 +201,7 @@ impl GHubApp {
                     ),
             )
             .child(muted(
-                "Format : propriétaire/dépôt (exemple : noah/DFWGHub) ou URL GitHub complète. Vide : la variable DFWGHUB_UPDATE_REPO puis la valeur intégrée au binaire sont utilisées.",
+                "Format : propriétaire/dépôt ou URL GitHub (vide = valeur intégrée).",
                 pal,
             ));
 
@@ -356,7 +363,7 @@ impl GHubApp {
             );
         }
         status_content = status_content.child(actions).child(muted(
-            "L'installation télécharge l'exécutable portable dans le dossier temporaire, renomme l'exécutable courant (DFWGHub.exe.old, supprimé au redémarrage), le remplace, relance DFWGHub puis ferme cette fenêtre. Aucune signature n'est vérifiée au-delà du HTTPS ; l'installateur NSIS n'est pas utilisé par cette mise à jour.",
+            "Remplacement automatique via HTTPS (exécutable portable uniquement).",
             pal,
         ));
 

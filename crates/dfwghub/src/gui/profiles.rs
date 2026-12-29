@@ -11,7 +11,8 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 
 use super::theme::{self, Typography as _};
 use super::widgets::{
-    self, Tone, badge, chip, control_button, control_input, icon, muted, panel, toggle,
+    self, Tone, badge, chip, control_button, control_input, icon, muted, panel, panel_header,
+    toggle,
 };
 use super::{GHubApp, SliderKind};
 use crate::engine::SharedState;
@@ -109,7 +110,7 @@ impl GHubApp {
                     )),
             )
             .child(muted(
-                "L'exécutable au premier plan est comparé au champ « Application » de chaque profil (sans casse ni suffixe .exe) ; sans correspondance, le profil « default » redevient actif. Les réglages matériels s'appliquent au premier périphérique détecté ; les liaisons de boutons suivent le profil actif.",
+                "Compare la fenêtre active au champ « Application » (sans .exe) ; défaut sinon.",
                 pal,
             ));
 
@@ -563,7 +564,20 @@ impl GHubApp {
                     .flex_1()
                     .min_w_0()
                     .gap_3()
-                    .child(panel(pal, "Profils", "file-text", list_panel_content)),
+                    .child(panel_header(
+                        pal,
+                        "Profils",
+                        "file-text",
+                        Some(
+                            badge(
+                                cx,
+                                format!("{} profil(s)", self.config.profiles.len()),
+                                Tone::Info,
+                            )
+                            .into_any_element(),
+                        ),
+                        list_panel_content,
+                    )),
             )
             .child(
                 v_flex()

@@ -186,6 +186,11 @@ pub fn normalize_theme_contrast(theme: &mut Theme) {
     normalize_theme_accent(theme);
 }
 
+/// Surface encastrée (en-tête, barre d'état, tuiles métriques, piste segmentée).
+pub fn surface_inset() -> Hsla {
+    rgb(0x000b_1018).into()
+}
+
 /// Dérive la palette de l'application depuis les jetons sémantiques du thème actif.
 pub fn palette(cx: &App) -> Palette {
     let t = cx.theme();
@@ -199,8 +204,8 @@ pub fn palette(cx: &App) -> Palette {
         border: t.border,
         text_primary: t.foreground,
         text_muted: t.muted_foreground,
-        card_radius: Pixels::from(14.),
-        control_radius: Pixels::from(9.),
+        card_radius: Pixels::from(12.),
+        control_radius: Pixels::from(8.),
         text_danger: legible_tint(t.danger, t.background, t.group_box),
     }
 }
@@ -229,17 +234,17 @@ pub fn init(cx: &mut App) {
 
 /// Teinte d'accent pour une ligne ou une puce sélectionnée.
 pub fn accent_tint() -> Hsla {
-    hsla(0.52, 0.82, 0.62, 0.13)
+    hsla(0.52, 0.82, 0.62, 0.14)
 }
 
 /// Teinte d'accent au survol d'un élément déjà sélectionné.
 pub fn accent_tint_hover() -> Hsla {
-    hsla(0.52, 0.82, 0.62, 0.19)
+    hsla(0.52, 0.82, 0.62, 0.21)
 }
 
 /// Teinte d'accent à l'appui sur un élément déjà sélectionné.
 pub fn accent_tint_active() -> Hsla {
-    hsla(0.52, 0.82, 0.62, 0.26)
+    hsla(0.52, 0.82, 0.62, 0.28)
 }
 
 /// Échelle typographique sémantique compacte.

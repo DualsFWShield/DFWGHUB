@@ -18,7 +18,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use super::buttons::mouse_image;
 use super::theme::{self, Palette, Typography as _};
 use super::widgets::{
-    self, Tone, badge, chip, control_button, control_input, divider, icon, muted, panel, toggle,
+    self, Tone, badge, callout, chip, control_button, control_input, divider, icon, muted, panel,
+    panel_header, toggle,
 };
 use super::{GHubApp, SliderKind};
 use crate::engine::SharedState;
@@ -361,9 +362,18 @@ impl GHubApp {
             .child(mode_tabs);
 
         // ---------- Barre d'outils compacte : Paramètres Windows + conflits + matériel ----------
-        if !snap.simulated && self.rgb_conflicts_checked.elapsed() >= std::time::Duration::from_secs(5)
+        if !snap.simulated && self.rgb_conflicts_checked.elapsed() >= std::time::Duration::from_secs(3)
         {
             self.rgb_conflicts = rgb_live::detect_rgb_conflicts();
+            let fresh_win = rgb_live::windows_dynamic_lighting_enabled();
+            if fresh_win == Some(true) && self.rgb_win_lighting != Some(true) {
+                self.rgb_win_lighting = Some(true);
+                if setting.enabled {
+                    self.release_rgb(cx);
+                }
+            } else if fresh_win.is_some() {
+                self.rgb_win_lighting = fresh_win;
+            }
             self.rgb_conflicts_checked = std::time::Instant::now();
         }
         let show_conflict = !snap.simulated && !self.rgb_conflicts.is_empty();
@@ -422,9 +432,6 @@ impl GHubApp {
                                 this.open_windows_lighting(cx)
                             })),
                     )
-                    .when(win_on, |this| {
-                        this.child(badge(cx, "Désactivez pour piloter LIGHTSYNC", Tone::Warning))
-                    })
                     .when(show_conflict, |this| {
                         this.child(
                             div()
@@ -610,27 +617,27 @@ impl GHubApp {
                 .child(dots)
         };
 
-        let action_row = |apply_label: &'static str, cx: &mut Context<Self>| {
-            h_flex()
+        let state_badge = if win_on {
+            badge(cx, "Contrôlé par Windows", Tone::Warning)
+        } else if setting.enabled {
+            badge(cx, "En direct", Tone::Accent)
+        } else {
+            badge(cx, "Firmware", Tone::Info)
+        };
+
+        let win_callout = win_on.then(|| {
+            callout(
+                cx,
+                Tone::Warning,
+                "Éclairage dynamique Windows actif — désactivez le commutateur ou touchez un réglage pour reprendre la main sur LIGHTSYNC.",
+            )
+        });
+        let wrap_controls = |controls: Div| -> Div {
+            v_flex()
                 .w_full()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .pt(px(2.))
-                .child(
-                    control_button("rgb-apply")
-                        .primary()
-                        .icon(icon("check"))
-                        .label(apply_label)
-                        .on_click(cx.listener(|this, _, window, cx| this.apply_rgb(window, cx))),
-                )
-                .child(
-                    control_button("rgb-release")
-                        .outline()
-                        .icon(icon("rotate-ccw"))
-                        .label("Rendre au firmware")
-                        .on_click(cx.listener(|this, _, _, cx| this.release_rgb(cx))),
-                )
+                .gap(px(9.))
+                .when_some(win_callout, |this, el| this.child(el))
+                .child(div().w_full().when(win_on, |this| this.opacity(0.50)).child(controls))
         };
 
         let left_card: Div = match setting.mode {
@@ -739,8 +746,13 @@ impl GHubApp {
                     _ => {}
                 }
 
-                body = body.child(action_row("Appliquer", cx));
-                panel(pal, "Préréglages", "sparkles", body)
+                panel_header(
+                    pal,
+                    "Préréglages",
+                    "sparkles",
+                    Some(state_badge.into_any_element()),
+                    wrap_controls(body),
+                )
             }
             RgbMode::Freestyle => {
                 // Bascule Sélection | Pinceau
@@ -752,7 +764,7 @@ impl GHubApp {
                     .rounded(pal.control_radius)
                     .border_1()
                     .border_color(pal.border)
-                    .bg(pal.page);
+                    .bg(theme::surface_inset());
                 for (is_brush, label, icon_name) in [
                     (false, "Sélection", "mouse-pointer"),
                     (true, "Pinceau", "paintbrush"),
@@ -766,7 +778,7 @@ impl GHubApp {
                             .gap(px(5.))
                             .h(px(24.))
                             .px(px(10.))
-                            .rounded(px(7.))
+                            .rounded(px(6.))
                             .text_size(px(12.))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
@@ -787,8 +799,7 @@ impl GHubApp {
                             }))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.rgb_freestyle_brush = is_brush;
-                                cx.notify();
+                                this.set_rgb_freestyle_tool(is_brush, cx);
                             })),
                     );
                 }
@@ -851,17 +862,21 @@ impl GHubApp {
                 if let Some(el) = brightness_slider_el {
                     body = body.child(el);
                 }
-                body = body
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(4.))
-                            .child(muted("LEDs (1 à 8 — cliquez sur la souris ou ici)", pal))
-                            .child(led_chips),
-                    )
-                    .child(action_row("Appliquer Freestyle", cx));
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(4.))
+                        .child(muted("LEDs (1 à 8 — cliquez sur la souris ou ici)", pal))
+                        .child(led_chips),
+                );
 
-                panel(pal, "Freestyle — 8 LEDs", "paintbrush", body)
+                panel_header(
+                    pal,
+                    "Freestyle — 8 LEDs",
+                    "paintbrush",
+                    Some(state_badge.into_any_element()),
+                    wrap_controls(body),
+                )
             }
             RgbMode::Animations => {
                 let mut anim_chips = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
@@ -909,9 +924,14 @@ impl GHubApp {
                 if let Some(el) = brightness_slider_el {
                     body = body.child(el);
                 }
-                body = body.child(action_row("Appliquer", cx));
 
-                panel(pal, "Animations", "wand-sparkles", body)
+                panel_header(
+                    pal,
+                    "Animations",
+                    "wand-sparkles",
+                    Some(state_badge.into_any_element()),
+                    wrap_controls(body),
+                )
             }
         };
 
@@ -933,7 +953,7 @@ impl GHubApp {
             .rounded(pal.control_radius)
             .border_1()
             .border_color(pal.border)
-            .bg(pal.page)
+            .bg(theme::surface_inset())
             .overflow_hidden()
             .child(mouse);
 
@@ -984,18 +1004,58 @@ impl GHubApp {
             format!("{mode_summary} · firmware")
         };
 
+        let mode_badge_label = match setting.mode {
+            RgbMode::Presets => "Préréglages",
+            RgbMode::Freestyle => "Freestyle",
+            RgbMode::Animations => "Animations",
+        };
+        let mut led_strip = h_flex()
+            .w(px(STAGE_W))
+            .h(px(20.))
+            .px(px(5.))
+            .py(px(4.))
+            .gap(px(4.))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(theme::surface_inset());
+        for (idx, color) in preview_leds.iter().enumerate() {
+            let selected = is_freestyle && self.rgb_selected_leds[idx];
+            led_strip = led_strip.child(
+                div()
+                    .id(("rgb-strip-seg", idx))
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(if selected {
+                        gpui::Hsla::white()
+                    } else {
+                        gpui::Hsla::white().opacity(0.18)
+                    })
+                    .bg(rgb(color_u32(*color)))
+                    .when(is_freestyle, |this| {
+                        this.cursor_pointer().on_click(
+                            cx.listener(move |this, _, _, cx| this.freestyle_click_led(idx, cx)),
+                        )
+                    }),
+            );
+        }
+
         let right_card = v_flex()
             .w(px(STAGE_W + 24.))
             .flex_shrink_0()
-            .child(panel(
+            .child(panel_header(
                 pal,
                 "Aperçu G502 X PLUS",
                 "mouse",
+                Some(badge(cx, mode_badge_label, Tone::Info).into_any_element()),
                 v_flex()
                     .w_full()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(7.))
                     .child(stage)
+                    .child(led_strip)
                     .child(muted(status_line, pal)),
             ));
 

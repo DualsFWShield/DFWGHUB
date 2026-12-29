@@ -549,8 +549,19 @@ impl Worker {
             self.log(LogLevel::Ok, format!("{count} périphérique(s) HID++ 2.0 prêt(s)."));
         }
         self.sync_remap();
-        for (idx, setting) in saved_rgb {
-            self.op_apply_rgb(idx, setting);
+        let win_lighting_active = !self.demo
+            && crate::rgb_live::windows_dynamic_lighting_enabled() == Some(true);
+        if win_lighting_active {
+            if !saved_rgb.is_empty() {
+                self.log(
+                    LogLevel::Info,
+                    "Éclairage dynamique Windows actif : profil LIGHTSYNC non appliqué au démarrage.",
+                );
+            }
+        } else {
+            for (idx, setting) in saved_rgb {
+                self.op_apply_rgb(idx, setting);
+            }
         }
     }
 
@@ -760,33 +771,84 @@ impl Worker {
     }
 
     /// Palier DPI suivant (`delta > 0`) ou précédent (`delta < 0`) dans la liste
-    /// de cyclage configurée. Premier appui vers le bas : dernier palier.
+    /// configurée. Si `dpi_cycle` est vrai (défaut), boucle entre max et min ;
+    /// sinon s'arrête en butée au palier max (G8) et au palier min (G7).
     fn dpi_step(&mut self, delta: i8) {
         let Some(key) = self.devices.first().map(|d| d.descriptor.key()) else {
             self.log(LogLevel::Warn, "Palier DPI : aucun périphérique.");
             return;
         };
-        let stages = self
+        let (mut stages, dpi_cycle) = self
             .config
             .devices
             .get(&key)
-            .map(|settings| settings.dpi_stages.clone())
-            .unwrap_or_default();
+            .map(|settings| (settings.dpi_stages.clone(), settings.dpi_cycle))
+            .unwrap_or_else(|| (Vec::new(), true));
+        stages.sort_unstable();
+        stages.dedup();
         if stages.is_empty() {
             self.log(
                 LogLevel::Warn,
-                "Aucun palier DPI configuré (onglet Capteurs → Paliers de cyclage).",
+                "Aucun palier DPI configuré (onglet Capteurs → Paliers DPI).",
             );
             return;
         }
-        // Premier appui vers le haut : premier palier configuré ; ensuite :
-        // palier suivant en boucle. Vers le bas : dernier palier d'abord.
         let len = stages.len();
-        let next = match self.manual_dpi_stage.get(&0).copied() {
-            Some(current) if delta >= 0 => (current + (delta as usize).max(1)) % len,
-            Some(current) => (current + len - ((-delta) as usize % len)) % len,
-            None if delta >= 0 => 0,
-            None => len - 1,
+        let next = if dpi_cycle {
+            // Premier appui vers le haut : premier palier configuré ; ensuite :
+            // palier suivant en boucle. Vers le bas : dernier palier d'abord.
+            match self.manual_dpi_stage.get(&0).copied() {
+                Some(current) if delta >= 0 => (current + (delta as usize).max(1)) % len,
+                Some(current) => (current + len - ((-delta) as usize % len)) % len,
+                None if delta >= 0 => 0,
+                None => len - 1,
+            }
+        } else {
+            let current_dpi = self
+                .shared
+                .lock()
+                .unwrap()
+                .snapshots
+                .first()
+                .and_then(|s| s.dpi.as_ref())
+                .map(|d| d.x);
+            if delta >= 0 {
+                match current_dpi {
+                    Some(cur) => match stages.iter().position(|&s| s > cur) {
+                        Some(idx) => idx,
+                        None => {
+                            self.manual_dpi_stage.insert(0, len - 1);
+                            return;
+                        }
+                    },
+                    None => {
+                        let prev = self.manual_dpi_stage.get(&0).copied();
+                        let idx = prev.map(|c| (c + 1).min(len - 1)).unwrap_or(0);
+                        if prev == Some(idx) && idx == len - 1 {
+                            return;
+                        }
+                        idx
+                    }
+                }
+            } else {
+                match current_dpi {
+                    Some(cur) => match stages.iter().rposition(|&s| s < cur) {
+                        Some(idx) => idx,
+                        None => {
+                            self.manual_dpi_stage.insert(0, 0);
+                            return;
+                        }
+                    },
+                    None => {
+                        let prev = self.manual_dpi_stage.get(&0).copied();
+                        let idx = prev.map(|c| c.saturating_sub(1)).unwrap_or(0);
+                        if prev == Some(idx) && idx == 0 {
+                            return;
+                        }
+                        idx
+                    }
+                }
+            }
         };
         self.manual_dpi_stage.insert(0, next);
         self.op_set_dpi(0, stages[next]);
@@ -2243,7 +2305,11 @@ mod tests {
         let mut config = Config::default();
         config.devices.insert(
             logi_hid::mock::simulated_descriptor().key(),
-            model::DeviceSettings { dpi_stages: vec![800, 1600, 3200], rgb: None },
+            model::DeviceSettings {
+                dpi_stages: vec![800, 1600, 3200],
+                dpi_cycle: true,
+                rgb: None,
+            },
         );
         let mut other = Profile::default_profile();
         other.name = "Autre".into();
@@ -2305,7 +2371,11 @@ mod tests {
         let mut config = Config::default();
         config.devices.insert(
             logi_hid::mock::simulated_descriptor().key(),
-            model::DeviceSettings { dpi_stages: vec![800, 1600, 3200], rgb: None },
+            model::DeviceSettings {
+                dpi_stages: vec![800, 1600, 3200],
+                dpi_cycle: true,
+                rgb: None,
+            },
         );
         let mut main = Profile::default_profile();
         main.buttons.clear();
@@ -2592,5 +2662,61 @@ mod tests {
         assert_eq!(&back.mapping[..11], &DEFAULT_PLAN_MAPPING[..]);
         assert_eq!(back.filter_mask, DEFAULT_PLAN_FILTER);
         assert_eq!(back.mode, Some(0x02));
+    }
+
+    #[test]
+    fn dpi_clamp_stops_at_min_and_max_for_g8_and_g7() {
+        let mut config = Config::default();
+        let key = logi_hid::mock::simulated_descriptor().key();
+        config.devices.insert(
+            key.clone(),
+            model::DeviceSettings {
+                dpi_stages: vec![800, 1600, 3200],
+                dpi_cycle: false,
+                rgb: None,
+            },
+        );
+        config.routing_enabled = true;
+        let handle = ready_engine(true, config.clone());
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
+        assert_eq!(dpi_of(&handle.snapshot_shared(), 0), Some(1600));
+
+        // G8 (emplacement 10, bit 0x0200) : monte à 3200 puis reste en butée.
+        handle.send(Command::TestSpyMask(0x0200));
+        handle.send(Command::TestSpyMask(0));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(3200)));
+
+        handle.send(Command::TestSpyMask(0x0200));
+        handle.send(Command::TestSpyMask(0));
+        handle.send(Command::TestSpyMask(0x0200));
+        handle.send(Command::TestSpyMask(0));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(dpi_of(&handle.snapshot_shared(), 0), Some(3200));
+
+        // G7 (emplacement 11, bit 0x0400) : descend à 1600 puis 800, et s'arrête.
+        handle.send(Command::TestSpyMask(0x0400));
+        handle.send(Command::TestSpyMask(0));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(1600)));
+
+        handle.send(Command::TestSpyMask(0x0400));
+        handle.send(Command::TestSpyMask(0));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(800)));
+
+        handle.send(Command::TestSpyMask(0x0400));
+        handle.send(Command::TestSpyMask(0));
+        handle.send(Command::TestSpyMask(0x0400));
+        handle.send(Command::TestSpyMask(0));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(dpi_of(&handle.snapshot_shared(), 0), Some(800));
+
+        // Réactivation du cyclage : G7 depuis 800 boucle vers 3200.
+        config.devices.get_mut(&key).unwrap().dpi_cycle = true;
+        handle.send(Command::UpdateConfig(Box::new(config)));
+        let _ = probe(&handle);
+        handle.send(Command::TestSpyMask(0x0400));
+        handle.send(Command::TestSpyMask(0));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(3200)));
+
+        handle.shutdown();
     }
 }

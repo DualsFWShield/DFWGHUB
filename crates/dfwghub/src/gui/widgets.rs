@@ -5,8 +5,8 @@
 //! contrôles à la hauteur maison.
 
 use gpui::{
-    App, Div, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, App, Div, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
@@ -73,6 +73,8 @@ pub fn badge(cx: &App, label: impl Into<SharedString>, tone: Tone) -> Div {
         .h(px(20.))
         .px(px(8.))
         .rounded_full()
+        .border_1()
+        .border_color(fg.opacity(0.28))
         .bg(bg)
         .text_caption()
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -80,11 +82,12 @@ pub fn badge(cx: &App, label: impl Into<SharedString>, tone: Tone) -> Div {
         .child(label.into())
 }
 
-/// Carte titrée (icône discrète + titre + contenu), motif `PanelCard` d'OpenLogi.
-pub fn panel(
+/// Carte titrée avec pastille d'icône et emplacement optionnel à droite de l'en-tête.
+pub fn panel_header(
     pal: Palette,
     title: impl Into<SharedString>,
     icon_name: &str,
+    right: Option<AnyElement>,
     content: impl IntoElement,
 ) -> Div {
     let title = title.into();
@@ -95,23 +98,120 @@ pub fn panel(
         .border_1()
         .border_color(pal.border)
         .bg(pal.panel)
-        .p(px(theme::CARD_PAD * 16.))
-        .gap(px(theme::CARD_GAP * 16.))
+        .p(px(12.))
+        .gap(px(9.))
         .when(!title.is_empty(), |this| {
             this.child(
                 h_flex()
+                    .w_full()
                     .items_center()
+                    .justify_between()
                     .gap_2()
-                    .child(icon(icon_name).size_4().text_color(theme::accent().opacity(0.85)))
+                    .pb(px(7.))
+                    .border_b_1()
+                    .border_color(pal.border.opacity(0.65))
                     .child(
-                        div()
-                            .text_subheading()
-                            .text_color(pal.text_primary)
-                            .child(title),
-                    ),
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(theme::accent().opacity(0.28))
+                                    .bg(theme::accent_tint())
+                                    .child(icon(icon_name).size(px(13.)).text_color(theme::accent())),
+                            )
+                            .child(
+                                div()
+                                    .text_subheading()
+                                    .text_color(pal.text_primary)
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .when_some(right, |this, el| {
+                        this.child(div().flex_shrink_0().child(el))
+                    }),
             )
         })
         .child(content)
+}
+
+/// Carte titrée (icône discrète + titre + contenu), motif `PanelCard` d'OpenLogi.
+pub fn panel(
+    pal: Palette,
+    title: impl Into<SharedString>,
+    icon_name: &str,
+    content: impl IntoElement,
+) -> Div {
+    panel_header(pal, title, icon_name, None, content)
+}
+
+/// Tuile métrique compacte encastrée pour les bandeaux de télémétrie.
+pub fn stat_tile(
+    pal: Palette,
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    sub: Option<SharedString>,
+    accent: bool,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .px(px(11.))
+        .py(px(7.))
+        .gap(px(2.))
+        .rounded(pal.control_radius)
+        .border_1()
+        .border_color(if accent {
+            theme::accent().opacity(0.35)
+        } else {
+            pal.border
+        })
+        .bg(theme::surface_inset())
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(pal.text_muted)
+                .truncate()
+                .child(label.into()),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_baseline()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(if accent {
+                            theme::accent()
+                        } else {
+                            pal.text_primary
+                        })
+                        .truncate()
+                        .child(value.into()),
+                )
+                .when_some(sub, |this, text| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_caption()
+                            .text_color(pal.text_muted)
+                            .child(text),
+                    )
+                }),
+        )
 }
 
 /// Encart d'information / avertissement teinté selon l'intention.
@@ -198,7 +298,7 @@ pub fn chip(
         .rounded(pal.control_radius)
         .border_1()
         .border_color(if selected {
-            theme::accent().opacity(0.65)
+            theme::accent().opacity(0.75)
         } else {
             pal.border
         })
@@ -226,9 +326,11 @@ pub fn progress_bar(pal: Palette, fraction: f32, color: Hsla) -> Div {
     let fraction = fraction.clamp(0.0, 1.0);
     div()
         .w_full()
-        .h(px(6.))
+        .h(px(5.))
         .rounded_full()
-        .bg(pal.muted)
+        .border_1()
+        .border_color(pal.border)
+        .bg(theme::surface_inset())
         .overflow_hidden()
         .child(
             div()

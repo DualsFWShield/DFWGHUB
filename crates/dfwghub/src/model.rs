@@ -370,13 +370,35 @@ impl RgbSetting {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceSettings {
     /// Paliers parcourus par l'action « Palier DPI suivant ».
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dpi_stages: Vec<u16>,
+    /// Si vrai (défaut), G8/G7 bouclent entre le palier max et min ;
+    /// si faux, G8 s'arrête au palier max et G7 au palier min.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub dpi_cycle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rgb: Option<RgbSetting>,
+}
+
+impl Default for DeviceSettings {
+    fn default() -> Self {
+        Self {
+            dpi_stages: Vec::new(),
+            dpi_cycle: true,
+            rgb: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -914,5 +936,30 @@ mod tests {
         assert_eq!(config.active_profile, "Gaming");
         assert!(config.profile("Gaming").is_some());
         assert_eq!(config.rename_profile(DEFAULT_PROFILE, "Autre"), DEFAULT_PROFILE);
+    }
+
+    #[test]
+    fn device_settings_dpi_cycle_defaults_true_and_roundtrips_false() {
+        let legacy: DeviceSettings =
+            serde_json::from_str(r#"{"dpi_stages":[800,1600]}"#).unwrap();
+        assert!(legacy.dpi_cycle);
+        assert_eq!(legacy.dpi_stages, vec![800, 1600]);
+
+        let serialized_default = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !serialized_default.contains("dpi_cycle"),
+            "dpi_cycle=true ne doit pas être sérialisé : {serialized_default}"
+        );
+
+        let clamped = DeviceSettings {
+            dpi_stages: vec![800, 1600, 3200],
+            dpi_cycle: false,
+            rgb: None,
+        };
+        let json = serde_json::to_string(&clamped).unwrap();
+        assert!(json.contains("\"dpi_cycle\":false"), "json={json}");
+        let roundtrip: DeviceSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, clamped);
+        assert!(!roundtrip.dpi_cycle);
     }
 }

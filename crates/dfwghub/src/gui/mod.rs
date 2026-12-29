@@ -39,7 +39,7 @@ use crate::rgb_live;
 use crate::update::{self, UpdateStatus};
 
 use self::theme::{Palette, Typography as _};
-use self::widgets::{Tone, badge, callout, control_button, icon, tone_colors};
+use self::widgets::{Tone, badge, callout, control_button, icon};
 
 const TABS: [(Tab, &str, &str); 7] = [
     (Tab::Devices, "Périphériques", "mouse"),
@@ -388,6 +388,8 @@ pub struct GHubApp {
     // Onglet Mises à jour.
     update_status: UpdateStatus,
     update_repo_edit: String,
+    // Onglet Journal.
+    log_filter: Option<LogLevel>,
 }
 
 impl GHubApp {
@@ -462,8 +464,16 @@ impl GHubApp {
             rgb_speed_slider: None,
             rgb_freestyle_brush: false,
             rgb_selected_leds: [true; 8],
-            rgb_win_lighting: rgb_live::windows_dynamic_lighting_enabled(),
-            rgb_conflicts: rgb_live::detect_rgb_conflicts(),
+            rgb_win_lighting: if demo {
+                Some(false)
+            } else {
+                rgb_live::windows_dynamic_lighting_enabled()
+            },
+            rgb_conflicts: if demo {
+                Vec::new()
+            } else {
+                rgb_live::detect_rgb_conflicts()
+            },
             rgb_conflicts_checked: Instant::now(),
             new_profile_name: String::new(),
             profile_rename: String::new(),
@@ -472,6 +482,7 @@ impl GHubApp {
             profile_app_edit: String::new(),
             update_status: update::status(),
             update_repo_edit,
+            log_filter: None,
         })
     }
 
@@ -527,6 +538,7 @@ impl GHubApp {
             profile_app_edit: String::new(),
             update_status: update::status(),
             update_repo_edit: String::new(),
+            log_filter: None,
         }
     }
 
@@ -560,8 +572,10 @@ impl GHubApp {
         self.tab = tab;
         self.notice = None;
         if tab == Tab::Lighting {
-            self.rgb_win_lighting = rgb_live::windows_dynamic_lighting_enabled();
-            self.rgb_conflicts = rgb_live::detect_rgb_conflicts();
+            if !self.demo {
+                self.rgb_win_lighting = rgb_live::windows_dynamic_lighting_enabled();
+                self.rgb_conflicts = rgb_live::detect_rgb_conflicts();
+            }
             self.rgb_conflicts_checked = Instant::now();
         }
         self.runtime.0.ui.borrow_mut().tab = Some(tab);
@@ -750,16 +764,45 @@ impl GHubApp {
             "rgb_hex" => {
                 self.rgb_hex_edit = value.clone();
                 if let Some(rgb) = model::parse_rgb(&value) {
-                    if let Some((_, setting)) = self.rgb_setting.as_mut() {
-                        setting.color = rgb;
+                    let changed = self
+                        .rgb_setting
+                        .as_ref()
+                        .is_some_and(|(_, s)| s.color != rgb);
+                    if changed {
+                        if !self.ensure_lightsync_control(cx) {
+                            cx.notify();
+                            return;
+                        }
+                        if let Some((_, setting)) = self.rgb_setting.as_mut() {
+                            setting.color = rgb;
+                            if setting.mode == RgbMode::Freestyle && !self.rgb_freestyle_brush {
+                                for (i, selected) in self.rgb_selected_leds.iter().enumerate() {
+                                    if *selected {
+                                        setting.freestyle_leds[i] = rgb;
+                                    }
+                                }
+                            }
+                        }
+                        self.apply_rgb_setting(cx);
                     }
                 }
             }
             "rgb_hex2" => {
                 self.rgb_hex2_edit = value.clone();
                 if let Some(rgb) = model::parse_rgb(&value) {
-                    if let Some((_, setting)) = self.rgb_setting.as_mut() {
-                        setting.secondary_color = rgb;
+                    let changed = self
+                        .rgb_setting
+                        .as_ref()
+                        .is_some_and(|(_, s)| s.secondary_color != rgb);
+                    if changed {
+                        if !self.ensure_lightsync_control(cx) {
+                            cx.notify();
+                            return;
+                        }
+                        if let Some((_, setting)) = self.rgb_setting.as_mut() {
+                            setting.secondary_color = rgb;
+                        }
+                        self.apply_rgb_setting(cx);
                     }
                 }
             }
@@ -880,7 +923,27 @@ impl GHubApp {
             "macro_new" => self.create_macro(window, cx),
             "profile_new" => self.create_profile(window, cx),
             "update_repo" => self.save_update_repo(window, cx),
-            "rgb_hex" | "rgb_hex2" => self.apply_rgb(window, cx),
+            "rgb_hex" | "rgb_hex2" => {
+                if let Some((_, setting)) = self.rgb_setting.clone() {
+                    self.rgb_hex_edit = model::format_rgb(setting.color);
+                    self.rgb_hex2_edit = model::format_rgb(setting.secondary_color);
+                    self.set_input_if_changed(
+                        "rgb_hex",
+                        self.rgb_hex_edit.clone(),
+                        "#0066FF",
+                        window,
+                        cx,
+                    );
+                    self.set_input_if_changed(
+                        "rgb_hex2",
+                        self.rgb_hex2_edit.clone(),
+                        "#A03CFF",
+                        window,
+                        cx,
+                    );
+                }
+                self.apply_rgb_setting(cx);
+            }
             _ => {}
         }
     }
@@ -1026,6 +1089,10 @@ impl GHubApp {
                 cx.notify();
             }
             SliderKind::RgbBrightness => {
+                if !self.ensure_lightsync_control(cx) {
+                    cx.notify();
+                    return;
+                }
                 let brightness = value.round().clamp(0.0, 100.0) as u8;
                 if let Some((_, setting)) = self.rgb_setting.as_mut() {
                     setting.brightness = brightness;
@@ -1037,6 +1104,10 @@ impl GHubApp {
                 }
             }
             SliderKind::RgbSpeed => {
+                if !self.ensure_lightsync_control(cx) {
+                    cx.notify();
+                    return;
+                }
                 let pct = value.round().clamp(1.0, 100.0) as u8;
                 let period_ms = rgb_live::period_ms_from_speed_pct(pct);
                 if let Some((_, setting)) = self.rgb_setting.as_mut() {
@@ -1106,6 +1177,17 @@ impl GHubApp {
                     settings.dpi_stages.remove(index);
                     self.commit();
                 }
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_dpi_cycle(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(snap) = self.current_snapshot_from_engine() {
+            let entry = self.config.devices.entry(snap.key.clone()).or_default();
+            if entry.dpi_cycle != enabled {
+                entry.dpi_cycle = enabled;
+                self.commit();
             }
         }
         cx.notify();
@@ -1325,10 +1407,51 @@ impl GHubApp {
     // Actions : Éclairage
     // ------------------------------------------------------------------
 
+    /// Garantit que DFWGHub a la main sur l'éclairage. Si « Paramètres Windows »
+    /// est actif, le désactive automatiquement avant d'appliquer un réglage
+    /// LIGHTSYNC. Renvoie `false` si la désactivation échoue (modification bloquée).
+    fn ensure_lightsync_control(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.rgb_win_lighting != Some(true) {
+            return true;
+        }
+        if self.demo {
+            self.rgb_win_lighting = Some(false);
+            self.toast(
+                LogLevel::Info,
+                "Paramètres Windows désactivés automatiquement : LIGHTSYNC actif.",
+            );
+            let _ = cx;
+            return true;
+        }
+        match rgb_live::set_windows_dynamic_lighting(false) {
+            Ok(()) => {
+                self.rgb_win_lighting = Some(false);
+                self.toast(
+                    LogLevel::Info,
+                    "Paramètres Windows désactivés automatiquement : LIGHTSYNC actif.",
+                );
+                true
+            }
+            Err(err) => {
+                self.notice = Some(format!(
+                    "Impossible de désactiver les Paramètres Windows : {err}"
+                ));
+                false
+            }
+        }
+    }
+
     fn apply_rgb_setting(&mut self, cx: &mut Context<Self>) {
         let Some(snap) = self.current_snapshot_from_engine() else {
             return;
         };
+        if self.rgb_setting.is_none() {
+            return;
+        }
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         let Some((_, mut setting)) = self.rgb_setting.clone() else {
             return;
         };
@@ -1343,22 +1466,6 @@ impl GHubApp {
         entry.rgb = Some(setting);
         self.commit();
         cx.notify();
-    }
-
-    fn apply_rgb(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, setting)) = self.rgb_setting.clone() {
-            self.rgb_hex_edit = model::format_rgb(setting.color);
-            self.rgb_hex2_edit = model::format_rgb(setting.secondary_color);
-            self.set_input_if_changed("rgb_hex", self.rgb_hex_edit.clone(), "#0066FF", window, cx);
-            self.set_input_if_changed(
-                "rgb_hex2",
-                self.rgb_hex2_edit.clone(),
-                "#A03CFF",
-                window,
-                cx,
-            );
-        }
-        self.apply_rgb_setting(cx);
     }
 
     fn release_rgb(&mut self, cx: &mut Context<Self>) {
@@ -1379,15 +1486,34 @@ impl GHubApp {
     }
 
     fn set_rgb_preset(&mut self, color: [u8; 3], window: &mut Window, cx: &mut Context<Self>) {
-        let auto_apply = if let Some((_, setting)) = self.rgb_setting.as_mut() {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
+        let should_apply = if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.color = color;
-            setting.mode != RgbMode::Freestyle
+            if setting.mode == RgbMode::Freestyle {
+                if self.rgb_freestyle_brush {
+                    false
+                } else {
+                    let mut any = false;
+                    for (i, selected) in self.rgb_selected_leds.iter().enumerate() {
+                        if *selected {
+                            setting.freestyle_leds[i] = color;
+                            any = true;
+                        }
+                    }
+                    any
+                }
+            } else {
+                true
+            }
         } else {
             false
         };
         self.rgb_hex_edit = model::format_rgb(color);
         self.set_input_if_changed("rgb_hex", self.rgb_hex_edit.clone(), "#0066FF", window, cx);
-        if auto_apply {
+        if should_apply {
             self.apply_rgb_setting(cx);
         } else {
             cx.notify();
@@ -1400,22 +1526,23 @@ impl GHubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let auto_apply = if let Some((_, setting)) = self.rgb_setting.as_mut() {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
+        if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.secondary_color = color;
-            setting.mode != RgbMode::Freestyle
-        } else {
-            false
-        };
+        }
         self.rgb_hex2_edit = model::format_rgb(color);
         self.set_input_if_changed("rgb_hex2", self.rgb_hex2_edit.clone(), "#A03CFF", window, cx);
-        if auto_apply {
-            self.apply_rgb_setting(cx);
-        } else {
-            cx.notify();
-        }
+        self.apply_rgb_setting(cx);
     }
 
     fn set_rgb_mode(&mut self, mode: RgbMode, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             if setting.mode != mode {
                 setting.mode = mode;
@@ -1425,6 +1552,10 @@ impl GHubApp {
     }
 
     fn set_rgb_preset_effect(&mut self, effect: RgbPresetEffect, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.mode = RgbMode::Presets;
             setting.preset = effect;
@@ -1433,6 +1564,10 @@ impl GHubApp {
     }
 
     fn set_rgb_animation(&mut self, anim: RgbAnimationKind, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.mode = RgbMode::Animations;
             setting.animation = anim;
@@ -1441,14 +1576,31 @@ impl GHubApp {
     }
 
     fn set_rgb_direction(&mut self, direction: u8, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.direction = direction;
         }
         self.apply_rgb_setting(cx);
     }
 
+    fn set_rgb_freestyle_tool(&mut self, brush: bool, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
+        self.rgb_freestyle_brush = brush;
+        cx.notify();
+    }
+
     fn freestyle_click_led(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= 8 {
+            return;
+        }
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
             return;
         }
         if self.rgb_freestyle_brush {
@@ -1464,12 +1616,20 @@ impl GHubApp {
     }
 
     fn freestyle_select_all(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         let all_on = self.rgb_selected_leds.iter().all(|selected| *selected);
         self.rgb_selected_leds = [!all_on; 8];
         cx.notify();
     }
 
     fn freestyle_paint_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.mode = RgbMode::Freestyle;
             let color = setting.color;
@@ -1488,6 +1648,10 @@ impl GHubApp {
     }
 
     fn freestyle_apply_gradient(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.mode = RgbMode::Freestyle;
             let c1 = setting.color;
@@ -1501,6 +1665,10 @@ impl GHubApp {
     }
 
     fn freestyle_apply_rainbow(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.mode = RgbMode::Freestyle;
             for i in 0..8 {
@@ -1511,6 +1679,10 @@ impl GHubApp {
     }
 
     fn freestyle_clear_all(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_lightsync_control(cx) {
+            cx.notify();
+            return;
+        }
         if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.mode = RgbMode::Freestyle;
             setting.freestyle_leds = [[0, 0, 0]; 8];
@@ -1519,17 +1691,33 @@ impl GHubApp {
     }
 
     fn toggle_windows_lighting(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        match rgb_live::set_windows_dynamic_lighting(enabled) {
+        let result = if self.demo {
+            Ok(())
+        } else {
+            rgb_live::set_windows_dynamic_lighting(enabled)
+        };
+        match result {
             Ok(()) => {
                 self.rgb_win_lighting = Some(enabled);
-                self.toast(
-                    LogLevel::Info,
-                    if enabled {
-                        "Éclairage dynamique Windows activé."
-                    } else {
-                        "Éclairage dynamique Windows désactivé : LIGHTSYNC piloté par DFWGHub."
-                    },
-                );
+                if enabled {
+                    self.release_rgb(cx);
+                    self.toast(
+                        LogLevel::Info,
+                        "Éclairage dynamique Windows activé : LIGHTSYNC mis en veille.",
+                    );
+                } else {
+                    self.toast(
+                        LogLevel::Info,
+                        "Éclairage dynamique Windows désactivé : LIGHTSYNC piloté par DFWGHub.",
+                    );
+                    let supports_rgb = self
+                        .current_snapshot_from_engine()
+                        .and_then(|s| s.rgb)
+                        .is_some();
+                    if supports_rgb && self.rgb_setting.is_some() {
+                        self.apply_rgb_setting(cx);
+                    }
+                }
             }
             Err(err) => {
                 self.notice = Some(err);
@@ -1766,6 +1954,12 @@ impl GHubApp {
                     .h(px(30.))
                     .px(px(9.))
                     .rounded(pal.control_radius)
+                    .border_1()
+                    .border_color(if selected {
+                        theme::accent().opacity(0.42)
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .font_weight(if selected {
@@ -1851,15 +2045,26 @@ impl GHubApp {
                 } else {
                     pal.control_active
                 };
+                let batt_pill = snap.battery.as_ref().and_then(|b| {
+                    let pct = b.percentage?;
+                    let color: Hsla = if pct <= 15 {
+                        cx.theme().danger
+                    } else if pct <= 35 {
+                        cx.theme().warning
+                    } else {
+                        cx.theme().success
+                    };
+                    Some((pct, b.charging, color))
+                });
                 device_area = device_area.child(
                     div()
                         .id(("top-device", index))
                         .flex()
                         .flex_shrink_0()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(5.))
                         .h(px(26.))
-                        .px(px(9.))
+                        .px(px(8.))
                         .rounded(pal.control_radius)
                         .border_1()
                         .border_color(if selected {
@@ -1872,7 +2077,7 @@ impl GHubApp {
                         } else {
                             pal.control
                         })
-                        .text_size(px(12.5))
+                        .text_size(px(12.))
                         .line_height(relative(1.2))
                         .font_weight(if selected {
                             FontWeight::SEMIBOLD
@@ -1885,6 +2090,25 @@ impl GHubApp {
                         .active(move |style| style.bg(active))
                         .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot_color))
                         .child(device_short_name(snap))
+                        .when_some(batt_pill, |this, (pct, charging, color)| {
+                            this.child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(12.))
+                                    .bg(pal.border),
+                            )
+                            .when(charging, |this| {
+                                this.child(icon("zap").size(px(11.)).text_color(color))
+                            })
+                            .child(
+                                div()
+                                    .font_family(widgets::MONO)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(format!("{pct}%")),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| this.select_device(index, cx))),
                 );
             }
@@ -1899,7 +2123,7 @@ impl GHubApp {
             .items_center()
             .border_b_1()
             .border_color(pal.border)
-            .bg(pal.page)
+            .bg(theme::surface_inset())
             .child(brand)
             .child(div().w(px(2.)))
             .child(nav)
@@ -1993,7 +2217,7 @@ impl GHubApp {
             .items_center()
             .border_t_1()
             .border_color(pal.border)
-            .bg(pal.page)
+            .bg(theme::surface_inset())
             .child(div().size(px(6.)).rounded_full().bg(dot_color))
             .child(
                 div()
@@ -2251,7 +2475,7 @@ pub(super) fn device_short_name(snapshot: &DeviceSnapshot) -> String {
     } else {
         snapshot.name.as_str()
     };
-    ellipsize(name, 22)
+    ellipsize(name, 16)
 }
 
 /// Tronque un texte trop long pour un emplacement étroit.
@@ -2272,11 +2496,6 @@ pub(super) fn level_tone(level: LogLevel) -> Tone {
         LogLevel::Warn => Tone::Warning,
         LogLevel::Error => Tone::Danger,
     }
-}
-
-/// Couleur de texte d'un niveau de journal.
-pub(super) fn level_color(cx: &App, level: LogLevel) -> Hsla {
-    tone_colors(cx, level_tone(level)).0
 }
 
 pub(super) const BINDING_KINDS: [&str; 7] = [

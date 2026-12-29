@@ -2,7 +2,7 @@
 //! SmartShift / crantage de la molette.
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement as _,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_kit::component::button::ButtonVariants as _;
@@ -10,7 +10,10 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::theme::{self, Typography as _};
-use super::widgets::{Tone, callout, chip, control_button, control_input, muted, panel};
+use super::widgets::{
+    self, Tone, badge, callout, chip, control_button, control_input, icon, muted, panel_header,
+    toggle,
+};
 use super::{GHubApp, SliderKind};
 use crate::engine::{Command, SharedState};
 
@@ -27,6 +30,10 @@ impl GHubApp {
         let pal = theme::palette(cx);
 
         // ---------- Sensibilité DPI ----------
+        let dpi_range_badge = snap
+            .dpi
+            .as_ref()
+            .map(|dpi| format!("{}–{} DPI", dpi.min(), dpi.max()));
         let dpi_content: AnyElement = match &snap.dpi {
             None => div()
                 .text_body()
@@ -62,24 +69,28 @@ impl GHubApp {
                         .child(
                             h_flex()
                                 .items_baseline()
-                                .gap_1()
+                                .gap(px(5.))
                                 .child(
                                     div()
-                                        .text_size(px(20.))
+                                        .text_size(px(26.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(pal.text_primary)
                                         .child(dpi.x.to_string()),
                                 )
-                                .child(muted("DPI", pal)),
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent())
+                                        .child("DPI"),
+                                ),
                         )
                         .child(muted(
                             format!(
-                                "Défaut {} · {}–{} DPI",
+                                "Défaut {}",
                                 dpi.default_x
                                     .map(|v| v.to_string())
                                     .unwrap_or_else(|| "?".to_string()),
-                                dpi.min(),
-                                dpi.max()
                             ),
                             pal,
                         )),
@@ -87,19 +98,17 @@ impl GHubApp {
                 if let Some(lod) = dpi.lod {
                     col = col.child(muted(format!("Lift-off distance (LOD) : {lod}"), pal));
                 }
+                if let Some(entity) = self.dpi_slider.as_ref().map(|slot| slot.entity.clone()) {
+                    col = col.child(Slider::new(&entity).horizontal());
+                }
                 let dpi_input = self.input("dpi", self.dpi_edit.to_string(), "ex. 1600", window, cx);
                 let mut row = h_flex()
                     .w_full()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_body()
-                            .text_color(pal.text_muted)
-                            .child("Nouvelle valeur :"),
-                    )
-                    .child(div().w(px(120.)).child(control_input(&dpi_input)))
+                    .child(muted("Valeur exacte :", pal))
+                    .child(div().w(px(108.)).child(control_input(&dpi_input)))
                     .child(
                         control_button("dpi-apply")
                             .primary()
@@ -107,17 +116,14 @@ impl GHubApp {
                             .on_click(cx.listener(|this, _, window, cx| this.apply_dpi_edit(window, cx))),
                     );
                 if self.dpi_edit != dpi.x {
-                    row = row.child(muted(format!("(appliqué : {} DPI)", dpi.x), pal));
+                    row = row.child(muted(format!("(actif : {} DPI)", dpi.x), pal));
                 }
                 col = col.child(row);
-                if let Some(entity) = self.dpi_slider.as_ref().map(|slot| slot.entity.clone()) {
-                    col = col.child(Slider::new(&entity).horizontal());
-                }
                 let mut presets_row = h_flex()
                     .w_full()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.));
+                    .gap(px(5.));
                 for preset in [400u16, 800, 1600, 3200, 6400, 12800, 25600] {
                     if (dpi.min()..=dpi.max()).contains(&preset) {
                         presets_row = presets_row.child(
@@ -142,50 +148,147 @@ impl GHubApp {
                             .child(presets_row),
                     )
                     .child(muted(
-                        format!(
-                            "{} valeurs prises en charge entre {} et {} DPI. La valeur est envoyée telle quelle : utilisez un pas accepté par le capteur.",
-                            dpi.supported.len(),
-                            dpi.min(),
-                            dpi.max()
-                        ),
+                        format!("{} pas matériels pris en charge par le capteur.", dpi.supported.len()),
                         pal,
                     ));
                 col.into_any_element()
             }
         };
 
-        // ---------- Paliers de cyclage ----------
-        let stages = self
+        // ---------- Paliers DPI (G8 / G7) ----------
+        let (stages, dpi_cycle) = self
             .config
             .devices
             .get(&snap.key)
-            .map(|settings| settings.dpi_stages.clone())
-            .unwrap_or_default();
+            .map(|settings| (settings.dpi_stages.clone(), settings.dpi_cycle))
+            .unwrap_or_else(|| (Vec::new(), true));
+        let current_dpi = snap.dpi.as_ref().map(|d| d.x);
         let stages_content: AnyElement = if stages.is_empty() {
-            div()
-                .text_body()
-                .text_color(pal.text_muted)
-                .child("Aucun palier défini. Ajoutez par exemple 800, 1600 et 3200 DPI, puis affectez l'action « Palier DPI suivant » à un bouton dans l'onglet Boutons & macros.")
-                .into_any_element()
+            muted(
+                "Aucun palier défini. Ajoutez par exemple 800, 1600 et 3200 DPI pour G8 / G7.",
+                pal,
+            )
+            .into_any_element()
         } else {
-            let mut row = h_flex().w_full().flex_wrap().items_center().gap_2();
+            let mut row = h_flex().w_full().flex_wrap().items_center().gap(px(6.));
             for (index, stage) in stages.iter().enumerate() {
+                let stage_val = *stage;
+                let active = current_dpi == Some(stage_val);
+                let hover_bg = if active {
+                    theme::accent_tint_hover()
+                } else {
+                    pal.control_hover
+                };
                 row = row.child(
-                    chip(("dpi-stage", index), format!("{stage} DPI  ✕"), false, pal).on_click(
-                        cx.listener(move |this, _, _, cx| this.remove_stage(index, cx)),
-                    ),
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .h(px(26.))
+                        .rounded(pal.control_radius)
+                        .border_1()
+                        .border_color(if active {
+                            theme::accent().opacity(0.75)
+                        } else {
+                            pal.border
+                        })
+                        .bg(if active {
+                            theme::accent_tint()
+                        } else {
+                            pal.control
+                        })
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id(("dpi-stage-apply", index))
+                                .flex()
+                                .items_center()
+                                .h_full()
+                                .px(px(9.))
+                                .text_size(px(12.5))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active {
+                                    theme::accent()
+                                } else {
+                                    pal.text_primary
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_dpi_preset(stage_val, window, cx)
+                                }))
+                                .child(format!("{stage_val} DPI")),
+                        )
+                        .child(div().w(px(1.)).h(px(14.)).bg(pal.border))
+                        .child(
+                            div()
+                                .id(("dpi-stage-rm", index))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(22.))
+                                .h_full()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.control_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_stage(index, cx)
+                                }))
+                                .child(icon("x").size(px(11.)).text_color(pal.text_muted)),
+                        ),
                 );
             }
             row.into_any_element()
         };
         let stage_input = self.input("new_stage", self.new_stage.clone(), "ex. 1600", window, cx);
+        let cycle_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(if dpi_cycle {
+                pal.border
+            } else {
+                theme::accent().opacity(0.35)
+            })
+            .bg(theme::surface_inset())
+            .child(
+                toggle("dpi-cycle-toggle", dpi_cycle)
+                    .accessibility_label("Cyclage en boucle des paliers DPI")
+                    .on_click(Self::on_switch(cx, |this, checked, _, cx| {
+                        this.set_dpi_cycle(checked, cx)
+                    })),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_body()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child("Cyclage en boucle"),
+                    )
+                    .child(muted(
+                        if dpi_cycle {
+                            "G8 et G7 bouclent entre le max et le min"
+                        } else {
+                            "G8 s'arrête au palier max, G7 au palier min"
+                        },
+                        pal,
+                    )),
+            );
         let stages_panel_content = v_flex()
             .w_full()
             .gap_2()
-            .child(muted(
-                "Paliers parcourus par l'action « Palier DPI suivant ».",
-                pal,
-            ))
+            .child(cycle_row)
             .child(stages_content)
             .child(
                 h_flex()
@@ -193,22 +296,26 @@ impl GHubApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_body()
-                            .text_color(pal.text_muted)
-                            .child("Ajouter :"),
-                    )
+                    .child(muted("Ajouter :", pal))
                     .child(div().w(px(96.)).child(control_input(&stage_input)))
                     .child(
                         control_button("stage-add")
                             .outline()
-                            .label("Ajouter le palier")
+                            .label("Ajouter")
                             .on_click(cx.listener(|this, _, window, cx| this.add_stage(window, cx))),
                     ),
             );
+        let stages_badge = if dpi_cycle {
+            badge(cx, "En boucle", Tone::Info)
+        } else {
+            badge(cx, "Butée min/max", Tone::Accent)
+        };
 
         // ---------- Taux de rapport ----------
+        let rate_badge = snap
+            .report_rate
+            .as_ref()
+            .map(|r| format!("{} Hz", r.current_hz));
         let rate_content: AnyElement = match &snap.report_rate {
             None => div()
                 .text_body()
@@ -234,8 +341,6 @@ impl GHubApp {
                         ),
                     );
                 }
-                let supported: Vec<String> =
-                    rate.supported_hz.iter().map(|hz| hz.to_string()).collect();
                 v_flex()
                     .w_full()
                     .gap_2()
@@ -245,20 +350,29 @@ impl GHubApp {
                             .items_baseline()
                             .justify_between()
                             .child(
-                                div()
-                                    .text_size(px(20.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.text_primary)
-                                    .child(format!("{} Hz", rate.current_hz)),
+                                h_flex()
+                                    .items_baseline()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(26.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(rate.current_hz.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::accent())
+                                            .child("Hz"),
+                                    ),
                             )
-                            .child(muted("Actuel", pal)),
+                            .child(muted("Appliqué en direct", pal)),
                     )
                     .child(row)
                     .child(muted(
-                        format!(
-                            "Pris en charge : {} Hz. Appliqué immédiatement (la souris repasse en mode logiciel si un profil embarqué était actif).",
-                            supported.join(", ")
-                        ),
+                        "Fréquence d'envoi USB / LIGHTSPEED (plus élevée = latence moindre).",
                         pal,
                     ))
                     .into_any_element()
@@ -266,6 +380,7 @@ impl GHubApp {
         };
 
         // ---------- SmartShift / crantage ----------
+        let ss_badge = snap.smart_shift.as_ref().map(|s| s.mode_label());
         let ss_content: AnyElement = match &snap.smart_shift {
             None => div()
                 .text_body()
@@ -311,7 +426,7 @@ impl GHubApp {
                                     .text_color(pal.text_primary)
                                     .child(shift.mode_label()),
                             )
-                            .child(muted(format!("Seuil : {}", shift.threshold), pal)),
+                            .child(muted(format!("Seuil : {} %", shift.threshold), pal)),
                     );
                 if let Some(torque) = shift.torque {
                     col = col.child(muted(format!("Couple (lecture seule) : {torque}"), pal));
@@ -320,7 +435,7 @@ impl GHubApp {
                     col = col.child(callout(
                         cx,
                         Tone::Info,
-                        "Crantage piloté par le commutateur physique de la souris : état en lecture seule sur ce modèle (aucun réglage logiciel).",
+                        "Crantage piloté par le commutateur physique de la souris (lecture seule sur ce modèle).",
                     ));
                 } else {
                     let mut modes = h_flex()
@@ -328,12 +443,7 @@ impl GHubApp {
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_body()
-                                .text_color(pal.text_muted)
-                                .child("Mode :"),
-                        );
+                        .child(muted("Mode :", pal));
                     for (mode, label) in [
                         (0u8, "SmartShift (auto)"),
                         (1, "Roue libre"),
@@ -344,6 +454,13 @@ impl GHubApp {
                             chip(("ss-mode", mode as usize), label, selected, pal).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.ss_mode = mode;
+                                    let device = this.device_idx;
+                                    let threshold = this.ss_threshold;
+                                    this.engine.send(Command::SetSmartShift {
+                                        device,
+                                        mode,
+                                        threshold,
+                                    });
                                     cx.notify();
                                 }),
                             ),
@@ -365,37 +482,18 @@ impl GHubApp {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_body()
+                                        .font_family(widgets::MONO)
+                                        .text_caption()
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.text_primary)
-                                        .child(format!("Seuil : {} %", self.ss_threshold)),
+                                        .child(format!("{} %", self.ss_threshold)),
                                 ),
                         );
                     }
-                    let mut apply_row = h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            control_button("ss-apply")
-                                .primary()
-                                .label("Appliquer")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let device = this.device_idx;
-                                    let mode = this.ss_mode;
-                                    let threshold = this.ss_threshold;
-                                    this.engine.send(Command::SetSmartShift {
-                                        device,
-                                        mode,
-                                        threshold,
-                                    });
-                                    cx.notify();
-                                })),
-                        );
-                    if self.ss_mode != shift.mode || self.ss_threshold != shift.threshold {
-                        apply_row = apply_row.child(muted("Modifications non appliquées", pal));
-                    }
-                    col = col.child(apply_row);
+                    col = col.child(muted(
+                        "Les modes et le seuil de déclenchement s'appliquent immédiatement.",
+                        pal,
+                    ));
                 }
                 col.into_any_element()
             }
@@ -411,11 +509,18 @@ impl GHubApp {
                     .flex_1()
                     .min_w_0()
                     .gap_3()
-                    .child(panel(pal, "Sensibilité DPI", "gauge", dpi_content))
-                    .child(panel(
+                    .child(panel_header(
                         pal,
-                        "Paliers de cyclage",
+                        "Sensibilité DPI",
+                        "gauge",
+                        dpi_range_badge.map(|lbl| badge(cx, lbl, Tone::Info).into_any_element()),
+                        dpi_content,
+                    ))
+                    .child(panel_header(
+                        pal,
+                        "Paliers DPI (G8 / G7)",
                         "list-restart",
+                        Some(stages_badge.into_any_element()),
                         stages_panel_content,
                     )),
             )
@@ -424,16 +529,18 @@ impl GHubApp {
                     .flex_1()
                     .min_w_0()
                     .gap_3()
-                    .child(panel(
+                    .child(panel_header(
                         pal,
                         "Taux de rapport",
                         "timer",
+                        rate_badge.map(|lbl| badge(cx, lbl, Tone::Accent).into_any_element()),
                         rate_content,
                     ))
-                    .child(panel(
+                    .child(panel_header(
                         pal,
                         "SmartShift (molette)",
                         "settings-2",
+                        ss_badge.map(|lbl| badge(cx, lbl, Tone::Info).into_any_element()),
                         ss_content,
                     )),
             );

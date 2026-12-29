@@ -9,7 +9,9 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 
 use super::theme::{self, Typography as _};
-use super::widgets::{self, Tone, badge, callout, chip, kv_row, muted, panel, progress_bar};
+use super::widgets::{
+    self, Tone, badge, callout, chip, kv_row, muted, panel, panel_header, progress_bar, stat_tile,
+};
 use super::{GHubApp, device_title};
 use crate::engine::{Command, SharedState};
 
@@ -29,7 +31,92 @@ impl GHubApp {
             (t.success, t.warning, t.danger)
         };
 
-        // ---------- Colonne gauche : identité + fonctions HID++ ----------
+        // ---------- Bandeau de télémétrie héro ----------
+        let battery_tile = match &snap.battery {
+            Some(battery) => {
+                if let Some(percent) = battery.percentage {
+                    let bar_color = if percent <= 15 {
+                        danger_color
+                    } else if percent <= 35 {
+                        warning_color
+                    } else {
+                        success_color
+                    };
+                    let sub = if battery.charging {
+                        "En charge"
+                    } else {
+                        battery.status_label.as_str()
+                    };
+                    stat_tile(
+                        pal,
+                        "BATTERIE",
+                        format!("{percent} %"),
+                        Some(SharedString::from(sub.to_string())),
+                        false,
+                    )
+                    .child(progress_bar(pal, percent as f32 / 100.0, bar_color))
+                } else {
+                    stat_tile(
+                        pal,
+                        "BATTERIE",
+                        battery.level_label.clone(),
+                        Some(SharedString::from(battery.status_label.clone())),
+                        false,
+                    )
+                }
+            }
+            None => stat_tile(pal, "ALIMENTATION", "Filaire", None, false),
+        };
+        let dpi_tile = stat_tile(
+            pal,
+            "SENSIBILITÉ",
+            snap.dpi
+                .as_ref()
+                .map(|d| format!("{} DPI", d.x))
+                .unwrap_or_else(|| "—".to_string()),
+            snap.dpi
+                .as_ref()
+                .and_then(|d| d.default_x)
+                .map(|def| SharedString::from(format!("Déf. {def}"))),
+            true,
+        );
+        let rate_tile = stat_tile(
+            pal,
+            "TAUX DE RAPPORT",
+            snap.report_rate
+                .as_ref()
+                .map(|r| format!("{} Hz", r.current_hz))
+                .unwrap_or_else(|| "—".to_string()),
+            None,
+            false,
+        );
+        let mode_tile = stat_tile(
+            pal,
+            "MODE MÉMOIRE",
+            match &snap.onboard {
+                Some(o) if o.onboard_mode => "Embarqué".to_string(),
+                Some(_) => "Hôte".to_string(),
+                None => "—".to_string(),
+            },
+            snap.onboard.as_ref().and_then(|o| {
+                if o.onboard_mode {
+                    o.active_profile.map(|p| SharedString::from(format!("Profil {p}")))
+                } else {
+                    Some(SharedString::from("Logiciel"))
+                }
+            }),
+            false,
+        );
+        let telemetry_strip = h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .gap(px(10.))
+            .child(battery_tile)
+            .child(dpi_tile)
+            .child(rate_tile)
+            .child(mode_tile);
+
+        // ---------- Colonne gauche : identité, firmware & alimentation ----------
         let hid_name = if snap.name.trim().is_empty() {
             "—".to_string()
         } else {
@@ -70,11 +157,26 @@ impl GHubApp {
                 pal,
                 "Origine",
                 SharedString::from(if snap.simulated {
-                    "Simulateur interne (démo)"
+                    "Simulateur (démo)"
                 } else {
                     "HID++ 2.0 sur HID"
                 }),
             ));
+        if let Some(battery) = &snap.battery {
+            identity = identity.child(widgets::divider(pal)).child(
+                div()
+                    .text_subheading()
+                    .text_color(pal.text_primary)
+                    .child("Alimentation"),
+            );
+            if battery.charging {
+                identity = identity.child(h_flex().child(badge(cx, "Branché / en charge", Tone::Success)));
+            }
+            if let Some(mv) = battery.voltage_mv {
+                identity = identity.child(kv_row(pal, "Tension", SharedString::from(format!("{mv} mV"))));
+            }
+            identity = identity.child(kv_row(pal, "Source", SharedString::from(battery.source.clone())));
+        }
         if !snap.firmware.is_empty() {
             identity = identity.child(widgets::divider(pal)).child(
                 div()
@@ -165,68 +267,7 @@ impl GHubApp {
             table.into_any_element()
         };
 
-        // ---------- Colonne droite : batterie + profils embarqués ----------
-        let battery_content: AnyElement = match &snap.battery {
-            Some(battery) => {
-                let mut col = v_flex().w_full().gap_2();
-                if let Some(percent) = battery.percentage {
-                    let bar_color = if percent <= 15 {
-                        danger_color
-                    } else if percent <= 35 {
-                        warning_color
-                    } else {
-                        success_color
-                    };
-                    col = col.child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(360.))
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_baseline()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(20.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(pal.text_primary)
-                                            .child(format!("{percent} %")),
-                                    )
-                                    .child(muted(battery.status_label.clone(), pal)),
-                            )
-                            .child(progress_bar(pal, percent as f32 / 100.0, bar_color)),
-                    );
-                } else {
-                    col = col.child(
-                        div()
-                            .text_subheading()
-                            .text_color(pal.text_primary)
-                            .child(format!(
-                                "{} — {}",
-                                battery.level_label, battery.status_label
-                            )),
-                    );
-                }
-                if battery.charging {
-                    col = col.child(
-                        h_flex().child(badge(cx, "Branché / en charge", Tone::Success)),
-                    );
-                }
-                if let Some(mv) = battery.voltage_mv {
-                    col = col.child(kv_row(pal, "Tension", SharedString::from(format!("{mv} mV"))));
-                }
-                col = col.child(kv_row(pal, "Source", SharedString::from(battery.source.clone())));
-                col.into_any_element()
-            }
-            None => div()
-                .text_body()
-                .text_color(pal.text_muted)
-                .child("Aucune information de batterie exposée (souris filaire ou fonctions absentes).")
-                .into_any_element(),
-        };
-
+        // ---------- Colonne droite : profils embarqués ----------
         let onboard_content: AnyElement = match &snap.onboard {
             None => div()
                 .text_body()
@@ -321,14 +362,14 @@ impl GHubApp {
                     }
                 }
                 col = col.child(buttons_row).child(muted(
-                    "L'écriture de profils embarqués dans la mémoire flash n'est pas implémentée : seuls la lecture et le changement de mode/profil actif le sont.",
+                    "Lecture et bascule hôte / embarqué uniquement (pas d'écriture flash).",
                     pal,
                 ));
                 col.into_any_element()
             }
         };
 
-        // Trois colonnes : identité + batterie, fonctions HID++, mémoire
+        // Trois colonnes : identité & alimentation, fonctions HID++, mémoire
         // embarquée. Tout tient dans la fenêtre dès l'ouverture.
         let mut right_col = v_flex()
             .flex_1()
@@ -361,15 +402,27 @@ impl GHubApp {
                     .flex_1()
                     .min_w_0()
                     .gap_3()
-                    .child(panel(pal, "Identité", "info", identity))
-                    .child(panel(pal, "Batterie", "battery-charging", battery_content)),
+                    .child(panel(pal, "Identité & alimentation", "info", identity)),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap_3()
-                    .child(panel(pal, "Fonctions HID++ 2.0", "list-restart", features_content)),
+                    .child(panel_header(
+                        pal,
+                        "Fonctions HID++ 2.0",
+                        "list-restart",
+                        Some(
+                            badge(
+                                cx,
+                                format!("{} fonctions", snap.features.len()),
+                                Tone::Info,
+                            )
+                            .into_any_element(),
+                        ),
+                        features_content,
+                    )),
             )
             .child(right_col);
 
@@ -390,6 +443,7 @@ impl GHubApp {
             .size_full()
             .gap_3()
             .child(header)
+            .child(telemetry_strip)
             .child(Self::scroll_area("scroll-devices", columns))
             .into_any_element()
     }
