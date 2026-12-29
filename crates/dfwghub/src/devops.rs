@@ -12,6 +12,7 @@ pub trait DeviceOps: Send {
     /// Relit la batterie (fonctions unifiées 0x1004 / 0x1000 / 0x1001).
     fn battery(&mut self) -> Result<Option<BatteryInfo>>;
     fn set_dpi(&mut self, dpi: u16) -> Result<Option<DpiInfo>>;
+    fn report_rate(&mut self) -> Result<Option<ReportRateInfo>>;
     fn set_report_rate(&mut self, hz: u32) -> Result<Option<ReportRateInfo>>;
     fn set_smart_shift(&mut self, mode: u8, threshold: u8) -> Result<Option<SmartShiftInfo>>;
     fn set_onboard_mode(&mut self, profile: Option<u8>) -> Result<Option<OnboardInfo>>;
@@ -64,6 +65,10 @@ impl<T: Transport + Send> DeviceOps for Device<T> {
 
     fn set_dpi(&mut self, dpi: u16) -> Result<Option<DpiInfo>> {
         Device::set_dpi(self, dpi)
+    }
+
+    fn report_rate(&mut self) -> Result<Option<ReportRateInfo>> {
+        Device::report_rate(self)
     }
 
     fn set_report_rate(&mut self, hz: u32) -> Result<Option<ReportRateInfo>> {

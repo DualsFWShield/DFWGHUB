@@ -387,6 +387,9 @@ pub struct DeviceSettings {
     /// si faux, G8 s'arrête au palier max et G7 au palier min.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub dpi_cycle: bool,
+    /// Taux de rapport (Hz) mémorisé pour ce périphérique (réappliqué au démarrage et au réveil).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_rate_hz: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rgb: Option<RgbSetting>,
 }
@@ -396,6 +399,7 @@ impl Default for DeviceSettings {
         Self {
             dpi_stages: Vec::new(),
             dpi_cycle: true,
+            report_rate_hz: None,
             rgb: None,
         }
     }
@@ -954,6 +958,7 @@ mod tests {
         let clamped = DeviceSettings {
             dpi_stages: vec![800, 1600, 3200],
             dpi_cycle: false,
+            report_rate_hz: None,
             rgb: None,
         };
         let json = serde_json::to_string(&clamped).unwrap();
@@ -961,5 +966,25 @@ mod tests {
         let roundtrip: DeviceSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, clamped);
         assert!(!roundtrip.dpi_cycle);
+    }
+
+    #[test]
+    fn device_settings_report_rate_roundtrip() {
+        let legacy: DeviceSettings = serde_json::from_str(r#"{"dpi_stages":[800]}"#).unwrap();
+        assert_eq!(legacy.report_rate_hz, None);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !legacy_json.contains("report_rate_hz"),
+            "report_rate_hz=None ne doit pas être sérialisé : {legacy_json}"
+        );
+
+        let with_rate = DeviceSettings {
+            report_rate_hz: Some(2000),
+            ..DeviceSettings::default()
+        };
+        let json = serde_json::to_string(&with_rate).unwrap();
+        assert!(json.contains("\"report_rate_hz\":2000"), "json={json}");
+        let back: DeviceSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.report_rate_hz, Some(2000));
     }
 }

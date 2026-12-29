@@ -333,11 +333,7 @@ impl GHubApp {
                     let selected = hz == rate.current_hz;
                     row = row.child(
                         chip(("rate-chip", index), format!("{hz} Hz"), selected, pal).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let device = this.device_idx;
-                                this.engine.send(Command::SetReportRate { device, hz });
-                                cx.notify();
-                            }),
+                            cx.listener(move |this, _, _, cx| this.set_report_rate(hz, cx)),
                         ),
                     );
                 }

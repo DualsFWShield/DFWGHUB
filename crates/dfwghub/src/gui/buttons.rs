@@ -33,7 +33,7 @@ use super::widgets::{
     toggle,
 };
 use super::{BINDING_KINDS, GHubApp, STEP_KINDS, binding_kind, step_kind};
-use crate::engine::{LogLevel, SharedState};
+use crate::engine::SharedState;
 use crate::model::{self, Binding, DEFAULT_PROFILE, MacroStep, Profile};
 use crate::platform;
 
@@ -588,22 +588,33 @@ impl GHubApp {
             );
         }
         toolbar = toolbar.child(div().flex_1().min_w(px(8.))).child(hook_status);
-        if !platform::is_elevated() {
+        if platform::is_elevated() {
+            toolbar = toolbar
+                .child(badge(cx, "Admin", Tone::Success))
+                .child(
+                    toggle("buttons-admin-startup", self.admin_startup_installed)
+                        .disabled(self.admin_startup_busy)
+                        .accessibility_label("Démarrer DFWGHub en administrateur sans invite UAC")
+                        .tooltip("Lance DFWGHub en administrateur à chaque session Windows sans invite UAC (Tâche planifiée officielle)")
+                        .on_click(Self::on_switch(cx, |this, checked, _window, cx| {
+                            this.toggle_admin_startup(checked, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .text_caption()
+                        .text_color(pal.text_muted)
+                        .child("Admin au démarrage"),
+                );
+        } else {
             toolbar = toolbar.child(
                 control_button("buttons-relaunch-admin")
                     .outline()
                     .label("Mode admin")
-                    .tooltip("Relance DFWGHub avec les droits administrateur (invite UAC) : les clics réinjectés fonctionnent alors aussi vers les applications élevées comme DFWOptimizer et le remap n'est plus suspendu.")
-                    .on_click(cx.listener(|this, _, _, cx| match platform::relaunch_as_admin() {
-                        Ok(()) => {
-                            crate::tray::begin_quit();
-                            cx.quit();
-                        }
-                        Err(err) => this.toast(
-                            LogLevel::Warn,
-                            format!("Relance en administrateur impossible : {err}"),
-                        ),
-                    })),
+                    .loading(self.admin_relaunch_pending)
+                    .disabled(self.admin_relaunch_pending)
+                    .tooltip("Relance DFWGHub en administrateur (invite UAC unique) et configure le démarrage admin sans prompt UAC (tâche planifiée officielle).")
+                    .on_click(cx.listener(|this, _, _, cx| this.relaunch_as_admin(cx))),
             );
         }
         // Barre d'outils compacte sur une seule ligne.

@@ -150,15 +150,16 @@ mod imp {
         Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreateIconIndirect,
-        CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO,
-        IDI_APPLICATION, IsIconic, LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-        MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-        SM_CXSMICON, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSEXW, WS_OVERLAPPED,
+        AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx,
+        CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+        DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
+        LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+        WS_OVERLAPPED,
     };
 
     use super::{
@@ -173,6 +174,9 @@ mod imp {
     /// un arrêt propre (la souris est rendue à son firmware avant la sortie).
     /// Valeur contractuelle partagée avec `installer/DFWGHub.nsi` : `0x8003`.
     pub(super) const WM_TRAY_QUIT: u32 = WM_APP + 3;
+    /// Message envoyé par une seconde instance lancée (ex. raccourci Bureau)
+    /// pour réveiller la fenêtre de l'instance déjà active (`0x8004`).
+    pub(super) const WM_TRAY_OPEN: u32 = WM_APP + 4;
     const MENU_OPEN: u32 = 1;
     const MENU_TOGGLE: u32 = 2;
     const MENU_QUIT: u32 = 3;
@@ -595,6 +599,10 @@ mod imp {
                 push_event(TrayEvent::Quit);
                 0
             }
+            WM_TRAY_OPEN => {
+                open_from_tray();
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
@@ -664,9 +672,10 @@ mod imp {
                 return;
             }
 
-            // Autorise une demande d'arrêt propre depuis un installateur non élevé
-            // même quand DFWGHub tourne en administrateur (UIPI).
+            // Autorise une demande d'arrêt propre ou de réveil depuis un processus
+            // non élevé même quand DFWGHub tourne en administrateur (UIPI).
             ChangeWindowMessageFilterEx(hwnd, WM_TRAY_QUIT, MSGFLT_ALLOW, null_mut());
+            ChangeWindowMessageFilterEx(hwnd, WM_TRAY_OPEN, MSGFLT_ALLOW, null_mut());
 
             if !add_icon(hwnd) {
                 let _ = reply.send(Err(
@@ -761,6 +770,19 @@ mod imp {
         }
     }
 
+    /// Réveille une instance déjà en cours d'exécution via `WM_TRAY_OPEN`.
+    pub fn focus_existing_instance() -> bool {
+        let class_name = wide("dfwghub-tray-window");
+        unsafe {
+            let hwnd = FindWindowW(class_name.as_ptr(), null());
+            if hwnd.is_null() {
+                return false;
+            }
+            let _ = AllowSetForegroundWindow(u32::MAX);
+            PostMessageW(hwnd, WM_TRAY_OPEN, 0, 0) != 0
+        }
+    }
+
     /// Demande au thread de notification de retirer l'icône et de s'arrêter.
     pub fn close_tray_window() {
         let hwnd = TRAY_HWND.load(Ordering::SeqCst) as HWND;
@@ -794,12 +816,16 @@ mod imp {
 
     pub fn show_main_window() {}
 
+    pub fn focus_existing_instance() -> bool {
+        false
+    }
+
     pub fn close_tray_window() {
         QUITTING.store(true, Ordering::SeqCst);
     }
 }
 
-pub use imp::{hwnd_of, set_battery, set_state, show_main_window, start};
+pub use imp::{focus_existing_instance, hwnd_of, set_battery, set_state, show_main_window, start};
 
 #[cfg(test)]
 mod tests {
@@ -816,6 +842,7 @@ mod tests {
     #[test]
     fn tray_quit_message_matches_installer_contract() {
         assert_eq!(imp::WM_TRAY_QUIT, 0x8003);
+        assert_eq!(imp::WM_TRAY_OPEN, 0x8004);
     }
 
     #[test]

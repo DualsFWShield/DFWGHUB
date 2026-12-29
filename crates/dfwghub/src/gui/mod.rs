@@ -390,6 +390,10 @@ pub struct GHubApp {
     update_repo_edit: String,
     // Onglet Journal.
     log_filter: Option<LogLevel>,
+    // Mode administrateur & tâche planifiée.
+    admin_relaunch_pending: bool,
+    admin_startup_installed: bool,
+    admin_startup_busy: bool,
 }
 
 impl GHubApp {
@@ -426,6 +430,31 @@ impl GHubApp {
         let engine = runtime.0.engine.clone();
         let demo = runtime.0.demo;
         let tray_error = runtime.0.tray_error.clone();
+        if !demo && platform::is_elevated() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = thread::Builder::new()
+                .name("dfwghub-check-admin-task".to_string())
+                .spawn(move || {
+                    let _ = tx.send(platform::is_admin_startup_installed());
+                });
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(80)).await;
+                    match rx.try_recv() {
+                        Ok(installed) => {
+                            let _ = this.update(cx, |app, cx| {
+                                app.admin_startup_installed = installed;
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            })
+            .detach();
+        }
         Ok(Self {
             engine,
             runtime,
@@ -483,6 +512,9 @@ impl GHubApp {
             update_status: update::status(),
             update_repo_edit,
             log_filter: None,
+            admin_relaunch_pending: false,
+            admin_startup_installed: false,
+            admin_startup_busy: false,
         })
     }
 
@@ -539,6 +571,9 @@ impl GHubApp {
             update_status: update::status(),
             update_repo_edit: String::new(),
             log_filter: None,
+            admin_relaunch_pending: false,
+            admin_startup_installed: false,
+            admin_startup_busy: false,
         }
     }
 
@@ -1193,6 +1228,131 @@ impl GHubApp {
         cx.notify();
     }
 
+    pub(super) fn set_report_rate(&mut self, hz: u32, cx: &mut Context<Self>) {
+        if let Some(snap) = self.current_snapshot_from_engine() {
+            let entry = self.config.devices.entry(snap.key.clone()).or_default();
+            if entry.report_rate_hz != Some(hz) {
+                entry.report_rate_hz = Some(hz);
+                self.commit();
+            }
+        }
+        let device = self.device_idx;
+        self.engine.send(Command::SetReportRate { device, hz });
+        cx.notify();
+    }
+
+    pub(super) fn relaunch_as_admin(&mut self, cx: &mut Context<Self>) {
+        if self.admin_relaunch_pending {
+            return;
+        }
+        self.admin_relaunch_pending = true;
+        let extra = if self.demo {
+            Vec::new()
+        } else {
+            vec!["--enable-admin-startup".to_string()]
+        };
+        let rx = platform::relaunch_as_admin_async(extra);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        let _ = cx.update(|cx| {
+                            crate::tray::begin_quit();
+                            cx.quit();
+                        });
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.admin_relaunch_pending = false;
+                            app.toast(
+                                LogLevel::Warn,
+                                format!("Relance en administrateur impossible : {err}"),
+                            );
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.admin_relaunch_pending = false;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_admin_startup(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.demo {
+            self.admin_startup_installed = enabled;
+            cx.notify();
+            return;
+        }
+        if self.admin_startup_busy {
+            return;
+        }
+        self.admin_startup_busy = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("dfwghub-admin-task".to_string())
+            .spawn(move || {
+                let res = if enabled {
+                    platform::install_admin_startup()
+                } else {
+                    platform::remove_admin_startup()
+                };
+                let _ = tx.send(res);
+            });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.admin_startup_busy = false;
+                            app.admin_startup_installed = enabled;
+                            app.toast(
+                                LogLevel::Ok,
+                                if enabled {
+                                    "Démarrage administrateur sans UAC activé (tâche planifiée DFWGHub)."
+                                } else {
+                                    "Démarrage administrateur sans UAC désactivé."
+                                },
+                            );
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.admin_startup_busy = false;
+                            app.notice = Some(err);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.admin_startup_busy = false;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn add_step(&mut self, kind: usize, cx: &mut Context<Self>) {
         if let Some(macro_def) = self.config.macros.get_mut(self.macro_idx) {
             macro_def.steps.push(new_step(kind));
@@ -1726,11 +1886,14 @@ impl GHubApp {
         cx.notify();
     }
 
-    fn open_windows_lighting(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = rgb_live::open_windows_lighting_settings() {
-            self.notice = Some(err);
-        }
-        cx.notify();
+    fn open_windows_lighting(&mut self, _cx: &mut Context<Self>) {
+        let tx = self.engine.tx.clone();
+        rgb_live::open_windows_lighting_settings_async(move |err| {
+            let _ = tx.send(Command::HostNotice {
+                level: LogLevel::Warn,
+                message: err,
+            });
+        });
     }
 
     // ------------------------------------------------------------------

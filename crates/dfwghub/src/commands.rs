@@ -30,6 +30,9 @@ pub struct Cli {
     /// Interne : attend la fin de ce processus avant de démarrer (relance UAC)
     #[arg(long, hide = true)]
     pub wait_pid: Option<u32>,
+    /// Interne : active le démarrage administrateur sans UAC (tâche planifiée)
+    #[arg(long, hide = true)]
+    pub enable_admin_startup: bool,
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -230,6 +233,13 @@ pub fn main_entry() -> i32 {
             if let Some(pid) = cli.wait_pid {
                 if pid != 0 && pid != std::process::id() {
                     let _ = platform::wait_for_process_exit(pid, Duration::from_secs(20));
+                }
+            } else if !cli.demo && crate::tray::focus_existing_instance() {
+                return 0;
+            }
+            if cli.enable_admin_startup && !cli.demo && platform::is_elevated() {
+                if let Err(err) = platform::install_admin_startup() {
+                    eprintln!("DFWGHub : démarrage administrateur : {err}");
                 }
             }
             match crate::gui::run(cli.demo) {
@@ -562,7 +572,22 @@ fn cmd_dpi(demo: bool, index: usize, value: Option<u16>, json: bool) -> Result<(
 fn cmd_rate(demo: bool, index: usize, hz: Option<u32>, json: bool) -> Result<(), String> {
     let mut device = open_selected(demo, index)?;
     let info = match hz {
-        Some(hz) => device.ops.set_report_rate(hz).map_err(hid_err)?,
+        Some(hz) => {
+            let applied = device.ops.set_report_rate(hz).map_err(hid_err)?;
+            if !demo {
+                if let Some(rate) = applied.as_ref() {
+                    let mut config = model::load_config();
+                    config
+                        .devices
+                        .entry(device.descriptor.key())
+                        .or_default()
+                        .report_rate_hz = Some(rate.current_hz);
+                    config.normalize();
+                    let _ = model::save_config(&config);
+                }
+            }
+            applied
+        }
         None => device.ops.snapshot().report_rate,
     };
     if json {

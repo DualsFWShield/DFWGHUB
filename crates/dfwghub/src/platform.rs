@@ -69,11 +69,107 @@ pub fn is_elevated() -> bool {
     imp::is_elevated()
 }
 
-/// Relance DFWGHub en administrateur (invite UAC). La nouvelle instance reçoit
-/// `--wait-pid <pid>` pour attendre la fin de celle-ci avant de démarrer son
-/// moteur : la souris est ainsi rendue proprement, sans double pilote.
-pub fn relaunch_as_admin() -> Result<(), String> {
-    imp::relaunch_as_admin()
+/// Relance DFWGHub en administrateur (invite UAC) sur un thread dédié afin
+/// de ne jamais bloquer ni faire crasher le thread UI GPUI (`0xc0000409`).
+/// Le résultat est envoyé une fois UAC validé (et le nouveau processus repris)
+/// ou refusé/annulé.
+pub fn relaunch_as_admin_async(
+    extra_args: Vec<String>,
+) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("dfwghub-relaunch-admin".to_string())
+        .spawn(move || {
+            let refs: Vec<&str> = extra_args.iter().map(String::as_str).collect();
+            let _ = tx.send(imp::relaunch_as_admin(&refs));
+        });
+    rx
+}
+
+/// Vrai si la tâche planifiée officielle `DFWGHub` (démarrage admin sans UAC)
+/// est actuellement enregistrée.
+pub fn is_admin_startup_installed() -> bool {
+    imp::is_admin_startup_installed()
+}
+
+/// Enregistre la tâche planifiée officielle `DFWGHub` (`HighestAvailable` à
+/// l'ouverture de session). Nécessite que DFWGHub s'exécute déjà en admin.
+pub fn install_admin_startup() -> Result<(), String> {
+    imp::install_admin_startup()
+}
+
+/// Supprime la tâche planifiée officielle `DFWGHub` (sans erreur si absente).
+pub fn remove_admin_startup() -> Result<(), String> {
+    imp::remove_admin_startup()
+}
+
+/// Échappe une chaîne pour insertion sûre dans un document XML.
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Génère le XML Task Scheduler 1.2 pour lancer DFWGHub en administrateur
+/// (`HighestAvailable`) à l'ouverture de session sans invite UAC répétée.
+fn build_admin_task_xml(exe_path: &str, work_dir: &str, user_id: Option<&str>) -> String {
+    let user_xml = match user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(user) => format!("<UserId>{}</UserId>", xml_escape(user)),
+        None => String::new(),
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Lance DFWGHub avec les droits administrateur sans invite UAC répétée.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      {user_xml}
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      {user_xml}
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        user_xml = user_xml,
+        exe = xml_escape(exe_path),
+        dir = xml_escape(work_dir),
+    )
 }
 
 /// Attend la fin du processus `pid`, au plus `timeout`. Renvoie vrai s'il
@@ -549,9 +645,13 @@ mod imp {
     }
 
     /// Relance l'exécutable courant avec le verbe `runas` (invite UAC).
-    pub(super) fn relaunch_as_admin() -> Result<(), String> {
+    /// Doit être appelé hors thread UI GPUI (COM STA + ShellExecuteW).
+    pub(super) fn relaunch_as_admin(extra_args: &[&str]) -> Result<(), String> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
 
         let exe = std::env::current_exe()
             .map_err(|err| format!("chemin de l'exécutable : {err}"))?;
@@ -560,9 +660,21 @@ mod imp {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let dir_w: Option<Vec<u16>> = exe.parent().map(|dir| {
+            dir.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
         let mut params = format!("--wait-pid {}", std::process::id());
         if std::env::args().any(|arg| arg == "--demo") {
             params.push_str(" --demo");
+        }
+        for arg in extra_args {
+            if !arg.is_empty() {
+                params.push(' ');
+                params.push_str(arg);
+            }
         }
         let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
         let verb: Vec<u16> = OsStr::new("runas")
@@ -570,14 +682,24 @@ mod imp {
             .chain(std::iter::once(0))
             .collect();
         let result = unsafe {
-            ShellExecuteW(
+            let com_ok = CoInitializeEx(
+                None,
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
+            .is_ok();
+            let dir_ptr = dir_w.as_ref().map_or(null(), |d| d.as_ptr());
+            let code = ShellExecuteW(
                 null_mut(),
                 verb.as_ptr(),
                 exe_w.as_ptr(),
                 params_w.as_ptr(),
-                null(),
+                dir_ptr,
                 SW_SHOWNORMAL,
-            )
+            );
+            if com_ok {
+                CoUninitialize();
+            }
+            code
         };
         if result as isize > 32 {
             Ok(())
@@ -586,6 +708,100 @@ mod imp {
                 "élévation refusée ou impossible (code {})",
                 result as isize
             ))
+        }
+    }
+
+    const ADMIN_TASK_NAME: &str = "DFWGHub";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn schtasks_cmd() -> std::process::Command {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("schtasks.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+
+    pub(super) fn is_admin_startup_installed() -> bool {
+        schtasks_cmd()
+            .args(["/Query", "/TN", ADMIN_TASK_NAME])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    pub(super) fn install_admin_startup() -> Result<(), String> {
+        if !is_elevated() {
+            return Err("les droits administrateur sont requis pour créer la tâche".to_string());
+        }
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("chemin de l'exécutable : {err}"))?;
+        let exe_str = exe.to_string_lossy();
+        let work_dir = exe
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let user_id = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(domain), Ok(user)) if !domain.is_empty() && !user.is_empty() => {
+                Some(format!("{domain}\\{user}"))
+            }
+            (_, Ok(user)) if !user.is_empty() => Some(user),
+            _ => None,
+        };
+        let xml = super::build_admin_task_xml(&exe_str, &work_dir, user_id.as_deref());
+        let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]); // BOM UTF-16LE requis par schtasks /XML
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dfwghub-admin-task-{}.xml",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &utf16_bytes)
+            .map_err(|err| format!("écriture du XML de tâche : {err}"))?;
+        let output = schtasks_cmd()
+            .args([
+                "/Create",
+                "/TN",
+                ADMIN_TASK_NAME,
+                "/XML",
+                &tmp_path.to_string_lossy(),
+                "/F",
+            ])
+            .output();
+        let _ = std::fs::remove_file(&tmp_path);
+        let output = output.map_err(|err| format!("lancement de schtasks.exe : {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(format!("schtasks /Create a échoué : {detail}"));
+        }
+        // Évite un double lancement depuis l'ancien raccourci Démarrage non élevé.
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let shortcut = std::path::PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup")
+                .join("DFWGHub.lnk");
+            if shortcut.exists() {
+                let _ = std::fs::remove_file(shortcut);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_admin_startup() -> Result<(), String> {
+        let output = schtasks_cmd()
+            .args(["/Delete", "/TN", ADMIN_TASK_NAME, "/F"])
+            .output()
+            .map_err(|err| format!("lancement de schtasks.exe : {err}"))?;
+        if output.status.success() || !is_admin_startup_installed() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(format!("schtasks /Delete a échoué : {stderr}"))
         }
     }
 
@@ -740,8 +956,20 @@ mod imp {
         false
     }
 
-    pub(super) fn relaunch_as_admin() -> Result<(), String> {
+    pub(super) fn relaunch_as_admin(_extra_args: &[&str]) -> Result<(), String> {
         Err("élévation disponible uniquement sous Windows".to_string())
+    }
+
+    pub(super) fn is_admin_startup_installed() -> bool {
+        false
+    }
+
+    pub(super) fn install_admin_startup() -> Result<(), String> {
+        Err("tâche planifiée disponible uniquement sous Windows".to_string())
+    }
+
+    pub(super) fn remove_admin_startup() -> Result<(), String> {
+        Ok(())
     }
 
     pub(super) fn wait_for_process_exit(_pid: u32, _timeout: std::time::Duration) -> bool {
@@ -752,13 +980,33 @@ mod imp {
 }
 
 pub use imp::PlatformHandle;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     #[test]
     fn own_process_integrity_level_is_readable() {
         let level =
             super::imp::integrity_level(0).expect("niveau d'intégrité du processus courant");
         assert!(level >= 0x1000, "niveau inattendu : {level:#x}");
+    }
+
+    #[test]
+    fn admin_task_xml_escapes_and_sets_highest_run_level() {
+        let xml = super::build_admin_task_xml(
+            r#"C:\Program Files\A & B\DFWGHub.exe"#,
+            r#"C:\Program Files\A & B"#,
+            Some(r#"PC\noah<test>"#),
+        );
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<Command>C:\\Program Files\\A &amp; B\\DFWGHub.exe</Command>"));
+        assert!(xml.contains("<WorkingDirectory>C:\\Program Files\\A &amp; B</WorkingDirectory>"));
+        assert!(xml.contains("<UserId>PC\\noah&lt;test&gt;</UserId>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+
+        let no_user = super::build_admin_task_xml(r#"C:\DFWGHub.exe"#, r#"C:\"#, None);
+        assert!(!no_user.contains("<UserId>"));
     }
 }
 

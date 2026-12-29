@@ -170,6 +170,7 @@ SectionEnd
 
 Section "Uninstall"
   Call un.EnsureNotRunning
+  nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "${APP_NAME}" /F'
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_EXE}.old"
   Delete "$INSTDIR\LICENSE"

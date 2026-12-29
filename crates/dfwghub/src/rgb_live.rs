@@ -199,7 +199,10 @@ mod imp {
 
     use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
     use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::Graphics::Gdi::{
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -443,10 +446,16 @@ mod imp {
         found
     }
 
-    pub fn open_windows_lighting_settings() -> Result<(), String> {
+    fn open_windows_lighting_settings_blocking() -> Result<(), String> {
+        const URI: &str = "ms-settings:personalization-lighting";
         unsafe {
+            let com_ok = CoInitializeEx(
+                None,
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
+            .is_ok();
             let verb = wide("open");
-            let uri = wide("ms-settings:personalization-lighting");
+            let uri = wide(URI);
             let result = ShellExecuteW(
                 null_mut(),
                 verb.as_ptr(),
@@ -455,15 +464,35 @@ mod imp {
                 null(),
                 SW_SHOWNORMAL,
             );
+            if com_ok {
+                CoUninitialize();
+            }
             if result as isize > 32 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "impossible d'ouvrir les paramètres Windows (code {})",
+                return Ok(());
+            }
+            match std::process::Command::new("explorer.exe").arg(URI).spawn() {
+                Ok(_) => Ok(()),
+                Err(err) => Err(format!(
+                    "impossible d'ouvrir les paramètres Windows (code {}, repli explorer : {err})",
                     result as isize
-                ))
+                )),
             }
         }
+    }
+
+    /// Ouvre la page Windows « Éclairage dynamique » dans un thread dédié
+    /// pour ne jamais pomper de messages Win32 de façon réentrante sur le
+    /// thread UI GPUI (évite le crash `0xc0000409`).
+    pub fn open_windows_lighting_settings_async(
+        on_error: impl FnOnce(String) + Send + 'static,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("dfwghub-win-settings".to_string())
+            .spawn(move || {
+                if let Err(err) = open_windows_lighting_settings_blocking() {
+                    on_error(err);
+                }
+            });
     }
 
     /// Capture l'écran principal en 16×9 puis moyenne 8 bandes verticales.
@@ -614,8 +643,10 @@ mod imp {
         Err("Éclairage dynamique Windows indisponible hors Windows.".to_string())
     }
 
-    pub fn open_windows_lighting_settings() -> Result<(), String> {
-        Err("Paramètres Windows indisponibles hors Windows.".to_string())
+    pub fn open_windows_lighting_settings_async(
+        on_error: impl FnOnce(String) + Send + 'static,
+    ) {
+        on_error("Paramètres Windows indisponibles hors Windows.".to_string());
     }
 
     pub fn sample_screen_8() -> Option<[[u8; 3]; 8]> {
@@ -637,7 +668,7 @@ mod imp {
 }
 
 pub use imp::{
-    AudioMeter, detect_rgb_conflicts, open_windows_lighting_settings, sample_screen_8,
+    AudioMeter, detect_rgb_conflicts, open_windows_lighting_settings_async, sample_screen_8,
     set_windows_dynamic_lighting, windows_dynamic_lighting_enabled,
 };
 

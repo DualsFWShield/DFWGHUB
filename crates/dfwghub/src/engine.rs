@@ -245,6 +245,7 @@ pub fn spawn(demo: bool, mut config: Config) -> EngineHandle {
                 rgb_claimed: HashSet::new(),
                 rgb_active: HashMap::new(),
                 rgb_restore_onboard: HashMap::new(),
+                user_forced_onboard: HashSet::new(),
                 fg_blocks_injection: false,
                 done: worker_done,
             };
@@ -281,6 +282,8 @@ struct Worker {
     rgb_active: HashMap<usize, RgbSetting>,
     /// Profil embarqué d'origine mémorisé avant la première prise de contrôle RGB.
     rgb_restore_onboard: HashMap<usize, Option<u8>>,
+    /// Périphériques volontairement passés en mode embarqué par l'utilisateur.
+    user_forced_onboard: HashSet<usize>,
     /// Application au premier plan plus élevée que DFWGHub : le remap
     /// universel reste suspendu (les boutons suivent leur action native).
     fg_blocks_injection: bool,
@@ -507,6 +510,7 @@ impl Worker {
         self.rgb_claimed.clear();
         self.rgb_active.clear();
         self.rgb_restore_onboard.clear();
+        self.user_forced_onboard.clear();
         {
             let mut shared = self.shared.lock().unwrap();
             shared.phase = EnginePhase::Discovering;
@@ -549,6 +553,9 @@ impl Worker {
             self.log(LogLevel::Ok, format!("{count} périphérique(s) HID++ 2.0 prêt(s)."));
         }
         self.sync_remap();
+        for idx in 0..self.devices.len() {
+            self.ensure_report_rate(idx, true);
+        }
         let win_lighting_active = !self.demo
             && crate::rgb_live::windows_dynamic_lighting_enabled() == Some(true);
         if win_lighting_active {
@@ -575,16 +582,18 @@ impl Worker {
                 fresh.push((index, info));
             }
         }
-        if fresh.is_empty() {
-            return;
-        }
-        let mut shared = self.shared.lock().unwrap();
-        for (index, info) in fresh {
-            if let Some(snapshot) = shared.snapshots.get_mut(index) {
-                if snapshot.battery.as_ref() != Some(&info) {
-                    snapshot.battery = Some(info);
+        if !fresh.is_empty() {
+            let mut shared = self.shared.lock().unwrap();
+            for (index, info) in fresh {
+                if let Some(snapshot) = shared.snapshots.get_mut(index) {
+                    if snapshot.battery.as_ref() != Some(&info) {
+                        snapshot.battery = Some(info);
+                    }
                 }
             }
+        }
+        for idx in 0..self.devices.len() {
+            self.ensure_report_rate(idx, false);
         }
     }
 
@@ -746,6 +755,8 @@ impl Worker {
         if let Some(hz) = profile.report_rate_hz {
             self.op_set_report_rate(device, hz);
             applied += 1;
+        } else {
+            self.ensure_report_rate(device, false);
         }
         if let Some(shift) = profile.smart_shift {
             self.op_set_smart_shift(device, shift.mode, shift.threshold);
@@ -1010,6 +1021,8 @@ impl Worker {
         if self.rgb_active.contains_key(&device) {
             self.reapply_active_rgb(device);
         }
+        self.user_forced_onboard.remove(&device);
+        self.ensure_report_rate(device, true);
     }
 
     /// Met à jour le mappage 0x8110 et le masque de l'espion quand les
@@ -1416,6 +1429,7 @@ impl Worker {
     }
 
     fn op_set_dpi(&mut self, device: usize, dpi: u16) {
+        self.user_forced_onboard.remove(&device);
         let Some(dev) = self.devices.get_mut(device) else {
             self.log(LogLevel::Error, format!("Périphérique {device} introuvable."));
             return;
@@ -1432,7 +1446,50 @@ impl Worker {
         }
     }
 
+    fn desired_report_rate(&self, device: usize) -> Option<u32> {
+        if device == 0 {
+            if let Some(hz) = self
+                .config
+                .profile(&self.active_profile)
+                .and_then(|p| p.report_rate_hz)
+            {
+                return Some(hz);
+            }
+        }
+        let key = self.devices.get(device)?.descriptor.key();
+        self.config
+            .devices
+            .get(&key)
+            .and_then(|settings| settings.report_rate_hz)
+    }
+
+    fn ensure_report_rate(&mut self, device: usize, force_from_onboard: bool) {
+        let Some(desired) = self.desired_report_rate(device) else {
+            return;
+        };
+        if !force_from_onboard && self.user_forced_onboard.contains(&device) {
+            return;
+        }
+        let current = self
+            .devices
+            .get_mut(device)
+            .and_then(|dev| dev.ops.report_rate().ok().flatten());
+        let Some(info) = current else {
+            return;
+        };
+        let needs_apply = info.supported_hz.contains(&desired) && info.current_hz != desired;
+        self.update_snapshot(device, |snapshot| {
+            if snapshot.report_rate.as_ref() != Some(&info) {
+                snapshot.report_rate = Some(info);
+            }
+        });
+        if needs_apply {
+            self.op_set_report_rate(device, desired);
+        }
+    }
+
     fn op_set_report_rate(&mut self, device: usize, hz: u32) {
+        self.user_forced_onboard.remove(&device);
         let Some(dev) = self.devices.get_mut(device) else {
             self.log(LogLevel::Error, format!("Périphérique {device} introuvable."));
             return;
@@ -1491,6 +1548,11 @@ impl Worker {
         let result = dev.ops.set_onboard_mode(profile);
         match result {
             Ok(Some(info)) => {
+                if info.onboard_mode {
+                    self.user_forced_onboard.insert(device);
+                } else {
+                    self.user_forced_onboard.remove(&device);
+                }
                 let message = match (info.onboard_mode, info.active_profile) {
                     (true, Some(active)) => format!("Mode embarqué : profil {active} actif."),
                     (true, None) => "Mode embarqué actif.".to_string(),
@@ -2308,6 +2370,7 @@ mod tests {
             model::DeviceSettings {
                 dpi_stages: vec![800, 1600, 3200],
                 dpi_cycle: true,
+                report_rate_hz: None,
                 rgb: None,
             },
         );
@@ -2374,6 +2437,7 @@ mod tests {
             model::DeviceSettings {
                 dpi_stages: vec![800, 1600, 3200],
                 dpi_cycle: true,
+                report_rate_hz: None,
                 rgb: None,
             },
         );
@@ -2673,6 +2737,7 @@ mod tests {
             model::DeviceSettings {
                 dpi_stages: vec![800, 1600, 3200],
                 dpi_cycle: false,
+                report_rate_hz: None,
                 rgb: None,
             },
         );
@@ -2716,6 +2781,46 @@ mod tests {
         handle.send(Command::TestSpyMask(0x0400));
         handle.send(Command::TestSpyMask(0));
         assert!(wait_until(&handle, Duration::from_secs(5), |s| dpi_of(s, 0) == Some(3200)));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn saved_report_rate_is_reapplied_on_startup_and_profile_return() {
+        let mut config = Config::default();
+        let key = logi_hid::mock::simulated_descriptor().key();
+        config.devices.insert(
+            key,
+            model::DeviceSettings {
+                report_rate_hz: Some(2000),
+                ..model::DeviceSettings::default()
+            },
+        );
+        let mut game = Profile::default_profile();
+        game.name = "Jeu".into();
+        game.report_rate_hz = Some(500);
+        config.add_profile(game);
+
+        let handle = ready_engine(true, config);
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0].report_rate.as_ref().map(|r| r.current_hz) == Some(2000)
+        }));
+
+        handle.send(Command::ApplyProfile {
+            device: 0,
+            name: "Jeu".into(),
+        });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0].report_rate.as_ref().map(|r| r.current_hz) == Some(500)
+        }));
+
+        handle.send(Command::ApplyProfile {
+            device: 0,
+            name: DEFAULT_PROFILE.into(),
+        });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0].report_rate.as_ref().map(|r| r.current_hz) == Some(2000)
+        }));
 
         handle.shutdown();
     }
