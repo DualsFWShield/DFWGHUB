@@ -130,7 +130,7 @@ Section "!${APP_NAME} (obligatoire)" SecMain
   SectionIn RO
   Call EnsureNotRunning
   SetOutPath "$INSTDIR"
-  Delete "$INSTDIR\${APP_EXE}.old"
+  Delete "$INSTDIR\${APP_EXE}.old*"
   SetOverwrite on
   File "..\target\release\${APP_EXE}"
   File "..\LICENSE"
@@ -174,7 +174,7 @@ Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${APP_NAME}"
   Delete "$INSTDIR\${APP_EXE}"
-  Delete "$INSTDIR\${APP_EXE}.old"
+  Delete "$INSTDIR\${APP_EXE}.old*"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

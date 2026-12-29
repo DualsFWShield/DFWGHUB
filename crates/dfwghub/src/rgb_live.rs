@@ -1,7 +1,7 @@
 //! Moteur RGB temps réel (animations logicielles 8 LEDs, échantillonneur
 //! d'écran, visualiseur audio) et intégration Windows Dynamic Lighting.
 
-use crate::model::RgbAnimationKind;
+use crate::model::{RgbAnimationKind, RgbSignal, SignalEffect};
 
 /// Applique un pourcentage de luminosité (0..=100) à une couleur RGB.
 pub fn apply_brightness(color: [u8; 3], brightness: u8) -> [u8; 3] {
@@ -188,6 +188,64 @@ pub fn render_audio_frame(
             (base[2] as f32 * intensity).round().clamp(0.0, 255.0) as u8,
         ];
         *slot = apply_brightness(lit, brightness);
+    }
+    out
+}
+
+/// Calcule une trame 8 LEDs pour un signal RGB externe (API / CLI / agents IA).
+pub fn render_signal_frame(signal: &RgbSignal, t_secs: f32) -> [[u8; 3]; 8] {
+    let speed = (signal.speed_ms.clamp(120, 10_000) as f32) / 1000.0;
+    let phase = (t_secs / speed).rem_euclid(1.0);
+    let tau = std::f32::consts::TAU;
+    let base_leds = signal.leds.unwrap_or([signal.color; 8]);
+    let off_color = signal.secondary_color.unwrap_or([0, 0, 0]);
+    let brightness = signal.brightness.min(100);
+    let mut out = [[0u8; 3]; 8];
+    match signal.effect {
+        SignalEffect::Solid => {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = apply_brightness(base_leds[i], brightness);
+            }
+        }
+        SignalEffect::Blink => {
+            let on = phase < 0.5;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let raw = if on { base_leds[i] } else { off_color };
+                *slot = apply_brightness(raw, brightness);
+            }
+        }
+        SignalEffect::Flash => {
+            // Double flash rapide suivi d'une courte pause.
+            let on = (0.0..0.14).contains(&phase) || (0.24..0.38).contains(&phase);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let raw = if on { base_leds[i] } else { off_color };
+                *slot = apply_brightness(raw, brightness);
+            }
+        }
+        SignalEffect::Pulse => {
+            let wave = 0.5 + 0.5 * (phase * tau - std::f32::consts::FRAC_PI_2).sin();
+            for (i, slot) in out.iter_mut().enumerate() {
+                let raw = lerp_rgb(off_color, base_leds[i], 0.08 + 0.92 * wave);
+                *slot = apply_brightness(raw, brightness);
+            }
+        }
+        SignalEffect::Wave => {
+            for (i, slot) in out.iter_mut().enumerate() {
+                let pos = i as f32 / 8.0;
+                let wave = 0.5 + 0.5 * ((pos - phase) * tau).sin();
+                let raw = lerp_rgb(off_color, base_leds[i], wave);
+                *slot = apply_brightness(raw, brightness);
+            }
+        }
+        SignalEffect::Progress => {
+            let progress = signal.progress.unwrap_or(0.0).clamp(0.0, 1.0);
+            let filled = progress * 8.0;
+            for (i, slot) in out.iter_mut().enumerate() {
+                let frac = (filled - i as f32).clamp(0.0, 1.0);
+                let raw = lerp_rgb(off_color, base_leds[i], frac);
+                *slot = apply_brightness(raw, brightness);
+            }
+        }
     }
     out
 }
@@ -728,5 +786,42 @@ mod tests {
         let silent = render_audio_frame(0.0, 0.0, 0.0, [0, 229, 255], [255, 40, 40], 100);
         let loud = render_audio_frame(1.0, 1.0, 1.0, [0, 229, 255], [255, 40, 40], 100);
         assert_ne!(silent[0], loud[0]);
+    }
+
+    #[test]
+    fn signal_frames_cover_all_effects() {
+        let base = RgbSignal {
+            color: [255, 0, 0],
+            secondary_color: Some([0, 0, 40]),
+            speed_ms: 400,
+            brightness: 100,
+            progress: Some(0.5),
+            ..RgbSignal::default()
+        };
+        for effect in SignalEffect::ALL {
+            let sig = RgbSignal { effect, ..base.clone() };
+            let f0 = render_signal_frame(&sig, 0.0);
+            let f1 = render_signal_frame(&sig, 0.25);
+            match effect {
+                SignalEffect::Solid => assert_eq!(f0, [[255, 0, 0]; 8]),
+                SignalEffect::Blink => {
+                    assert_eq!(f0[0], [255, 0, 0]);
+                    assert_eq!(f1[0], [0, 0, 40]);
+                }
+                SignalEffect::Flash => {
+                    assert_eq!(f0[0], [255, 0, 0]);
+                    let off = render_signal_frame(&sig, 0.30);
+                    assert_eq!(off[0], [0, 0, 40]);
+                }
+                SignalEffect::Pulse => assert_ne!(f0[0], f1[0]),
+                SignalEffect::Wave => assert_ne!(f0[0], f0[4]),
+                SignalEffect::Progress => {
+                    assert_eq!(f0[0], [255, 0, 0]);
+                    assert_eq!(f0[3], [255, 0, 0]);
+                    assert_eq!(f0[4], [0, 0, 40]);
+                    assert_eq!(f0[7], [0, 0, 40]);
+                }
+            }
+        }
     }
 }

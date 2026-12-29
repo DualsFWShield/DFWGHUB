@@ -44,6 +44,12 @@ pub enum Binding {
     },
     /// Joue une macro à l'appui.
     Macro { macro_id: String },
+    /// Lance une application (ou ouvre un fichier/URI avec son programme associé).
+    LaunchApp {
+        path: String,
+        #[serde(default)]
+        args: String,
+    },
     /// Passe au palier DPI suivant de la liste de cyclage.
     DpiCycle,
     /// Bascule SmartShift entre roue libre et crantée.
@@ -65,6 +71,7 @@ impl Binding {
             Binding::Disabled => "Désactivé",
             Binding::Key { .. } => "Touche / raccourci",
             Binding::Macro { .. } => "Macro",
+            Binding::LaunchApp { .. } => "Lancer une app",
             Binding::DpiCycle => "Palier DPI suivant",
             Binding::SmartShiftToggle => "Basculer SmartShift",
             Binding::ProfileNext => "Profil suivant",
@@ -94,7 +101,54 @@ pub fn binding_label(binding: &Binding) -> String {
         }
         Binding::Macro { macro_id } if macro_id.is_empty() => "Macro (aucune)".to_string(),
         Binding::Macro { macro_id } => format!("Macro : {macro_id}"),
+        Binding::LaunchApp { path, .. } if path.trim().is_empty() => "App (aucune)".to_string(),
+        Binding::LaunchApp { path, .. } => {
+            let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+            format!("App : {name}")
+        }
         other => other.kind_label().to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroMouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+
+impl MacroMouseButton {
+    pub const ALL: [MacroMouseButton; 5] = [
+        MacroMouseButton::Left,
+        MacroMouseButton::Right,
+        MacroMouseButton::Middle,
+        MacroMouseButton::X1,
+        MacroMouseButton::X2,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MacroMouseButton::Left => "Gauche",
+            MacroMouseButton::Right => "Droit",
+            MacroMouseButton::Middle => "Molette",
+            MacroMouseButton::X1 => "X1 (retour)",
+            MacroMouseButton::X2 => "X2 (avancer)",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "gauche" | "l" => Some(Self::Left),
+            "right" | "droit" | "droite" | "r" => Some(Self::Right),
+            "middle" | "molette" | "m" | "center" => Some(Self::Middle),
+            "x1" | "back" | "retour" | "4" => Some(Self::X1),
+            "x2" | "forward" | "avancer" | "5" => Some(Self::X2),
+            _ => None,
+        }
     }
 }
 
@@ -110,12 +164,48 @@ pub enum MacroStep {
     KeyDown { key: String },
     KeyUp { key: String },
     Delay { ms: u32 },
-    /// Tape une chaîne caractère par caractère (disposition US).
+    /// Tape une chaîne Unicode caractère par caractère (supporte AZERTY et accents).
     Text {
         text: String,
         #[serde(default = "default_hold")]
         hold_ms: u32,
     },
+    /// Appuie puis relâche un raccourci (touche + modificateurs).
+    Shortcut {
+        key: String,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        alt: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        win: bool,
+        #[serde(default = "default_hold")]
+        hold_ms: u32,
+    },
+    /// Lance une application Windows (avec arguments facultatifs).
+    LaunchApp {
+        path: String,
+        #[serde(default)]
+        args: String,
+    },
+    /// Ouvre une URL dans le navigateur par défaut.
+    OpenUrl { url: String },
+    /// Exécute une commande shell (PowerShell / cmd).
+    RunCommand {
+        command: String,
+        #[serde(default = "default_true")]
+        hidden: bool,
+    },
+    /// Clique un bouton de la souris.
+    MouseClick {
+        button: MacroMouseButton,
+        #[serde(default = "default_hold")]
+        hold_ms: u32,
+    },
+    /// Fait défiler la molette verticale (positif = haut, négatif = bas).
+    MouseScroll { delta: i32 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -370,12 +460,296 @@ impl RgbSetting {
     }
 }
 
+pub const DEFAULT_RGB_API_PORT: u16 = 27150;
+
+fn default_rgb_api_port() -> u16 {
+    DEFAULT_RGB_API_PORT
+}
+
 fn default_true() -> bool {
     true
 }
 
 fn is_true(v: &bool) -> bool {
     *v
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalEffect {
+    #[default]
+    Solid,
+    Blink,
+    Flash,
+    Pulse,
+    Wave,
+    Progress,
+}
+
+impl SignalEffect {
+    #[allow(dead_code)]
+    pub const ALL: [SignalEffect; 6] = [
+        SignalEffect::Solid,
+        SignalEffect::Blink,
+        SignalEffect::Flash,
+        SignalEffect::Pulse,
+        SignalEffect::Wave,
+        SignalEffect::Progress,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SignalEffect::Solid => "Fixe",
+            SignalEffect::Blink => "Clignotement",
+            SignalEffect::Flash => "Flash",
+            SignalEffect::Pulse => "Pulsation",
+            SignalEffect::Wave => "Vague",
+            SignalEffect::Progress => "Progression",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "solid" | "fixed" | "fixe" => Some(Self::Solid),
+            "blink" | "clignotement" | "clignote" => Some(Self::Blink),
+            "flash" | "strobe" => Some(Self::Flash),
+            "pulse" | "breathing" | "pulsation" => Some(Self::Pulse),
+            "wave" | "vague" => Some(Self::Wave),
+            "progress" | "progression" | "bar" => Some(Self::Progress),
+            _ => None,
+        }
+    }
+}
+
+fn default_signal_id() -> String {
+    "default".to_string()
+}
+
+fn default_signal_source() -> String {
+    "external".to_string()
+}
+
+fn default_signal_color() -> [u8; 3] {
+    [255, 40, 40]
+}
+
+fn default_signal_speed_ms() -> u32 {
+    500
+}
+
+fn default_signal_brightness() -> u8 {
+    100
+}
+
+/// Signal RGB temporaire envoyé par une application externe (agent IA, build, CLI, script).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RgbSignal {
+    #[serde(default = "default_signal_id")]
+    pub id: String,
+    #[serde(default = "default_signal_source")]
+    pub source: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_signal_color")]
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub secondary_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub effect: SignalEffect,
+    #[serde(default = "default_signal_speed_ms")]
+    pub speed_ms: u32,
+    #[serde(default = "default_signal_brightness")]
+    pub brightness: u8,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default)]
+    pub leds: Option<[[u8; 3]; 8]>,
+}
+
+impl Default for RgbSignal {
+    fn default() -> Self {
+        Self {
+            id: default_signal_id(),
+            source: default_signal_source(),
+            label: None,
+            color: default_signal_color(),
+            secondary_color: None,
+            effect: SignalEffect::Solid,
+            speed_ms: default_signal_speed_ms(),
+            brightness: default_signal_brightness(),
+            duration_ms: None,
+            priority: 0,
+            progress: None,
+            leds: None,
+        }
+    }
+}
+
+impl RgbSignal {
+    pub fn normalized(mut self) -> Self {
+        if self.id.trim().is_empty() {
+            self.id = default_signal_id();
+        }
+        if self.source.trim().is_empty() {
+            self.source = default_signal_source();
+        }
+        self.speed_ms = self.speed_ms.clamp(120, 10_000);
+        self.brightness = self.brightness.min(100);
+        if let Some(p) = self.progress.as_mut() {
+            *p = p.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    pub fn display_label(&self) -> String {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{} · {}", self.source, self.effect.label()))
+    }
+}
+
+pub const SIGNAL_PRESET_NAMES: &[&str] = &[
+    "attention",
+    "done",
+    "working",
+    "build_ok",
+    "build_fail",
+    "warning",
+    "notify",
+];
+
+/// Convertit un nom de couleur (FR/EN) ou un code hexadécimal (`#RRGGBB` / `RRGGBB`) en RGB.
+pub fn parse_color_name_or_hex(raw: &str) -> Option<[u8; 3]> {
+    if let Some(rgb) = parse_rgb(raw) {
+        return Some(rgb);
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "red" | "rouge" => Some([255, 32, 32]),
+        "green" | "vert" => Some([0, 230, 80]),
+        "blue" | "bleu" => Some([0, 110, 255]),
+        "cyan" | "aqua" => Some([0, 229, 255]),
+        "yellow" | "jaune" => Some([255, 210, 0]),
+        "orange" | "amber" | "ambre" => Some([255, 130, 0]),
+        "purple" | "violet" | "magenta" => Some([170, 50, 255]),
+        "pink" | "rose" => Some([255, 60, 160]),
+        "white" | "blanc" => Some([255, 255, 255]),
+        "off" | "black" | "noir" | "éteint" | "eteint" => Some([0, 0, 0]),
+        _ => None,
+    }
+}
+
+/// Construit un signal RGB prêt à l'emploi à partir d'un nom de préréglage.
+pub fn signal_preset(name: &str) -> Option<RgbSignal> {
+    let key = name.trim().to_ascii_lowercase().replace('-', "_");
+    let signal = match key.as_str() {
+        "attention" | "help" | "need_user" | "agent_attention" => RgbSignal {
+            id: "attention".into(),
+            source: "preset".into(),
+            label: Some("Attention requise".into()),
+            color: [255, 28, 28],
+            secondary_color: Some([40, 0, 0]),
+            effect: SignalEffect::Blink,
+            speed_ms: 420,
+            brightness: 100,
+            duration_ms: None,
+            priority: 100,
+            progress: None,
+            leds: None,
+        },
+        "done" | "success" | "finished" | "agent_done" => RgbSignal {
+            id: "done".into(),
+            source: "preset".into(),
+            label: Some("Terminé".into()),
+            color: [0, 235, 85],
+            secondary_color: Some([0, 80, 30]),
+            effect: SignalEffect::Pulse,
+            speed_ms: 1100,
+            brightness: 100,
+            duration_ms: Some(12_000),
+            priority: 60,
+            progress: None,
+            leds: None,
+        },
+        "working" | "thinking" | "building" | "running" => RgbSignal {
+            id: "working".into(),
+            source: "preset".into(),
+            label: Some("En cours…".into()),
+            color: [0, 210, 255],
+            secondary_color: Some([0, 40, 120]),
+            effect: SignalEffect::Wave,
+            speed_ms: 900,
+            brightness: 90,
+            duration_ms: None,
+            priority: 40,
+            progress: None,
+            leds: None,
+        },
+        "build_ok" | "ci_ok" | "pass" => RgbSignal {
+            id: "build_ok".into(),
+            source: "build".into(),
+            label: Some("Build réussi".into()),
+            color: [0, 230, 80],
+            secondary_color: None,
+            effect: SignalEffect::Solid,
+            speed_ms: 500,
+            brightness: 100,
+            duration_ms: Some(10_000),
+            priority: 70,
+            progress: None,
+            leds: None,
+        },
+        "build_fail" | "error" | "fail" | "ci_fail" => RgbSignal {
+            id: "build_fail".into(),
+            source: "build".into(),
+            label: Some("Build échoué".into()),
+            color: [255, 24, 24],
+            secondary_color: None,
+            effect: SignalEffect::Flash,
+            speed_ms: 700,
+            brightness: 100,
+            duration_ms: Some(20_000),
+            priority: 95,
+            progress: None,
+            leds: None,
+        },
+        "warning" | "warn" => RgbSignal {
+            id: "warning".into(),
+            source: "preset".into(),
+            label: Some("Avertissement".into()),
+            color: [255, 165, 0],
+            secondary_color: Some([80, 40, 0]),
+            effect: SignalEffect::Pulse,
+            speed_ms: 900,
+            brightness: 100,
+            duration_ms: Some(15_000),
+            priority: 75,
+            progress: None,
+            leds: None,
+        },
+        "notify" | "ping" | "info" => RgbSignal {
+            id: "notify".into(),
+            source: "preset".into(),
+            label: Some("Notification".into()),
+            color: [160, 70, 255],
+            secondary_color: None,
+            effect: SignalEffect::Flash,
+            speed_ms: 600,
+            brightness: 100,
+            duration_ms: Some(4_000),
+            priority: 50,
+            progress: None,
+            leds: None,
+        },
+        _ => return None,
+    };
+    Some(signal)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -425,6 +799,15 @@ pub struct Config {
     /// Dépôt GitHub (« propriétaire/dépôt ») utilisé par la mise à jour intégrée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_repo: Option<String>,
+    /// Active l'API locale HTTP JSON permettant à d'autres applis / agents IA de piloter le RGB.
+    #[serde(default = "default_true")]
+    pub rgb_api_enabled: bool,
+    /// Port TCP local (127.0.0.1 uniquement) de l'API RGB.
+    #[serde(default = "default_rgb_api_port")]
+    pub rgb_api_port: u16,
+    /// Jeton facultatif requis par l'API RGB (`Authorization: Bearer` ou `X-DFWGHub-Token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rgb_api_token: Option<String>,
 }
 
 impl Default for Config {
@@ -437,6 +820,9 @@ impl Default for Config {
             macros: Vec::new(),
             devices: BTreeMap::new(),
             update_repo: None,
+            rgb_api_enabled: true,
+            rgb_api_port: DEFAULT_RGB_API_PORT,
+            rgb_api_token: None,
         }
     }
 }
@@ -472,6 +858,15 @@ impl Config {
             .update_repo
             .as_deref()
             .and_then(crate::update::normalize_repo);
+        if self.rgb_api_port < 1024 {
+            self.rgb_api_port = DEFAULT_RGB_API_PORT;
+        }
+        self.rgb_api_token = self
+            .rgb_api_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
 
     pub fn profile(&self, name: &str) -> Option<&Profile> {
@@ -633,9 +1028,178 @@ pub const KEY_NAMES: &[&str] = &[
     "NUMPAD3", "NUMPAD4", "NUMPAD5", "NUMPAD6", "NUMPAD7", "NUMPAD8", "NUMPAD9",
 ];
 
-/// Convertit un nom de touche (insensible à la casse) en code virtuel Windows.
+/// Touche cliquable dans le sélecteur rapide de l'interface.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyOption {
+    pub label: &'static str,
+    pub vk_name: &'static str,
+}
+
+/// Catégorie de touches pour le sélecteur rapide.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyCategory {
+    pub name: &'static str,
+    pub keys: &'static [KeyOption],
+}
+
+pub const KEY_CATEGORIES: &[KeyCategory] = &[
+    KeyCategory {
+        name: "Média",
+        keys: &[
+            KeyOption { label: "Play/Pause", vk_name: "MEDIAPLAY" },
+            KeyOption { label: "Suivant", vk_name: "MEDIANEXT" },
+            KeyOption { label: "Précédent", vk_name: "MEDIAPREV" },
+            KeyOption { label: "Stop", vk_name: "MEDIASTOP" },
+            KeyOption { label: "Vol +", vk_name: "VOLUMEUP" },
+            KeyOption { label: "Vol −", vk_name: "VOLUMEDOWN" },
+            KeyOption { label: "Muet", vk_name: "VOLUMEMUTE" },
+        ],
+    },
+    KeyCategory {
+        name: "F13–F24",
+        keys: &[
+            KeyOption { label: "F13", vk_name: "F13" },
+            KeyOption { label: "F14", vk_name: "F14" },
+            KeyOption { label: "F15", vk_name: "F15" },
+            KeyOption { label: "F16", vk_name: "F16" },
+            KeyOption { label: "F17", vk_name: "F17" },
+            KeyOption { label: "F18", vk_name: "F18" },
+            KeyOption { label: "F19", vk_name: "F19" },
+            KeyOption { label: "F20", vk_name: "F20" },
+            KeyOption { label: "F21", vk_name: "F21" },
+            KeyOption { label: "F22", vk_name: "F22" },
+            KeyOption { label: "F23", vk_name: "F23" },
+            KeyOption { label: "F24", vk_name: "F24" },
+        ],
+    },
+    KeyCategory {
+        name: "F1–F12",
+        keys: &[
+            KeyOption { label: "F1", vk_name: "F1" },
+            KeyOption { label: "F2", vk_name: "F2" },
+            KeyOption { label: "F3", vk_name: "F3" },
+            KeyOption { label: "F4", vk_name: "F4" },
+            KeyOption { label: "F5", vk_name: "F5" },
+            KeyOption { label: "F6", vk_name: "F6" },
+            KeyOption { label: "F7", vk_name: "F7" },
+            KeyOption { label: "F8", vk_name: "F8" },
+            KeyOption { label: "F9", vk_name: "F9" },
+            KeyOption { label: "F10", vk_name: "F10" },
+            KeyOption { label: "F11", vk_name: "F11" },
+            KeyOption { label: "F12", vk_name: "F12" },
+        ],
+    },
+    KeyCategory {
+        name: "Nav.",
+        keys: &[
+            KeyOption { label: "Espace", vk_name: "SPACE" },
+            KeyOption { label: "Entrée", vk_name: "ENTER" },
+            KeyOption { label: "Tab", vk_name: "TAB" },
+            KeyOption { label: "Échap", vk_name: "ESC" },
+            KeyOption { label: "Retour arr.", vk_name: "BACKSPACE" },
+            KeyOption { label: "Suppr", vk_name: "DELETE" },
+            KeyOption { label: "Inser", vk_name: "INSERT" },
+            KeyOption { label: "Début", vk_name: "HOME" },
+            KeyOption { label: "Fin", vk_name: "END" },
+            KeyOption { label: "Pg préc.", vk_name: "PAGEUP" },
+            KeyOption { label: "Pg suiv.", vk_name: "PAGEDOWN" },
+            KeyOption { label: "↑", vk_name: "UP" },
+            KeyOption { label: "↓", vk_name: "DOWN" },
+            KeyOption { label: "←", vk_name: "LEFT" },
+            KeyOption { label: "→", vk_name: "RIGHT" },
+        ],
+    },
+    KeyCategory {
+        name: "A–Z",
+        keys: &[
+            KeyOption { label: "A", vk_name: "A" },
+            KeyOption { label: "B", vk_name: "B" },
+            KeyOption { label: "C", vk_name: "C" },
+            KeyOption { label: "D", vk_name: "D" },
+            KeyOption { label: "E", vk_name: "E" },
+            KeyOption { label: "F", vk_name: "F" },
+            KeyOption { label: "G", vk_name: "G" },
+            KeyOption { label: "H", vk_name: "H" },
+            KeyOption { label: "I", vk_name: "I" },
+            KeyOption { label: "J", vk_name: "J" },
+            KeyOption { label: "K", vk_name: "K" },
+            KeyOption { label: "L", vk_name: "L" },
+            KeyOption { label: "M", vk_name: "M" },
+            KeyOption { label: "N", vk_name: "N" },
+            KeyOption { label: "O", vk_name: "O" },
+            KeyOption { label: "P", vk_name: "P" },
+            KeyOption { label: "Q", vk_name: "Q" },
+            KeyOption { label: "R", vk_name: "R" },
+            KeyOption { label: "S", vk_name: "S" },
+            KeyOption { label: "T", vk_name: "T" },
+            KeyOption { label: "U", vk_name: "U" },
+            KeyOption { label: "V", vk_name: "V" },
+            KeyOption { label: "W", vk_name: "W" },
+            KeyOption { label: "X", vk_name: "X" },
+            KeyOption { label: "Y", vk_name: "Y" },
+            KeyOption { label: "Z", vk_name: "Z" },
+        ],
+    },
+    KeyCategory {
+        name: "0–9",
+        keys: &[
+            KeyOption { label: "0", vk_name: "0" },
+            KeyOption { label: "1", vk_name: "1" },
+            KeyOption { label: "2", vk_name: "2" },
+            KeyOption { label: "3", vk_name: "3" },
+            KeyOption { label: "4", vk_name: "4" },
+            KeyOption { label: "5", vk_name: "5" },
+            KeyOption { label: "6", vk_name: "6" },
+            KeyOption { label: "7", vk_name: "7" },
+            KeyOption { label: "8", vk_name: "8" },
+            KeyOption { label: "9", vk_name: "9" },
+        ],
+    },
+    KeyCategory {
+        name: "Pavé num.",
+        keys: &[
+            KeyOption { label: "Num 0", vk_name: "NUMPAD0" },
+            KeyOption { label: "Num 1", vk_name: "NUMPAD1" },
+            KeyOption { label: "Num 2", vk_name: "NUMPAD2" },
+            KeyOption { label: "Num 3", vk_name: "NUMPAD3" },
+            KeyOption { label: "Num 4", vk_name: "NUMPAD4" },
+            KeyOption { label: "Num 5", vk_name: "NUMPAD5" },
+            KeyOption { label: "Num 6", vk_name: "NUMPAD6" },
+            KeyOption { label: "Num 7", vk_name: "NUMPAD7" },
+            KeyOption { label: "Num 8", vk_name: "NUMPAD8" },
+            KeyOption { label: "Num 9", vk_name: "NUMPAD9" },
+            KeyOption { label: "Num +", vk_name: "NUMPADADD" },
+            KeyOption { label: "Num −", vk_name: "NUMPADSUB" },
+            KeyOption { label: "Num ×", vk_name: "NUMPADMUL" },
+            KeyOption { label: "Num ÷", vk_name: "NUMPADDIV" },
+            KeyOption { label: "Num .", vk_name: "NUMPADDEC" },
+        ],
+    },
+    KeyCategory {
+        name: "Système",
+        keys: &[
+            KeyOption { label: "Ctrl", vk_name: "CTRL" },
+            KeyOption { label: "Maj", vk_name: "SHIFT" },
+            KeyOption { label: "Alt", vk_name: "ALT" },
+            KeyOption { label: "Win G", vk_name: "LWIN" },
+            KeyOption { label: "Win D", vk_name: "RWIN" },
+            KeyOption { label: "Menu", vk_name: "APPS" },
+            KeyOption { label: "Impr.", vk_name: "PRINTSCREEN" },
+            KeyOption { label: "Pause", vk_name: "PAUSE" },
+            KeyOption { label: "Préc. nav.", vk_name: "BROWSERBACK" },
+            KeyOption { label: "Suiv. nav.", vk_name: "BROWSERFORWARD" },
+            KeyOption { label: "Actualiser", vk_name: "BROWSERREFRESH" },
+            KeyOption { label: "Accueil", vk_name: "BROWSERHOME" },
+            KeyOption { label: "Calc.", vk_name: "CALCULATOR" },
+            KeyOption { label: "Verr. maj", vk_name: "CAPSLOCK" },
+            KeyOption { label: "Verr. num", vk_name: "NUMLOCK" },
+        ],
+    },
+];
+
+/// Convertit un nom de touche (insensible à la casse, alias FR/EN) en code virtuel Windows.
 pub fn key_to_vk(key: &str) -> Option<u16> {
-    let upper = key.trim().to_ascii_uppercase();
+    let upper = key.trim().to_uppercase();
     if upper.is_empty() {
         return None;
     }
@@ -662,32 +1226,41 @@ pub fn key_to_vk(key: &str) -> Option<u16> {
         }
     }
     let vk = match upper.as_str() {
-        "BACKSPACE" | "BACK" => 0x08,
+        "BACKSPACE" | "BACK" | "RETOUR" => 0x08,
         "TAB" => 0x09,
-        "ENTER" | "RETURN" => 0x0D,
-        "SHIFT" => 0x10,
+        "ENTER" | "RETURN" | "ENTREE" | "ENTRÉE" => 0x0D,
+        "SHIFT" | "MAJ" => 0x10,
         "CTRL" | "CONTROL" => 0x11,
         "ALT" | "MENU" => 0x12,
         "PAUSE" => 0x13,
         "CAPSLOCK" => 0x14,
-        "ESC" | "ESCAPE" => 0x1B,
-        "SPACE" => 0x20,
-        "PAGEUP" | "PRIOR" => 0x21,
-        "PAGEDOWN" | "NEXT" => 0x22,
-        "END" => 0x23,
-        "HOME" => 0x24,
-        "LEFT" => 0x25,
-        "UP" => 0x26,
-        "RIGHT" => 0x27,
-        "DOWN" => 0x28,
-        "PRINTSCREEN" | "PRTSC" => 0x2C,
-        "INSERT" | "INS" => 0x2D,
-        "DELETE" | "DEL" => 0x2E,
-        "LWIN" | "LWINDOWS" => 0x5B,
+        "ESC" | "ESCAPE" | "ECHAP" | "ÉCHAP" => 0x1B,
+        "SPACE" | "ESPACE" => 0x20,
+        "PAGEUP" | "PRIOR" | "PGPREC" => 0x21,
+        "PAGEDOWN" | "NEXT" | "PGSUIV" => 0x22,
+        "END" | "FIN" => 0x23,
+        "HOME" | "DEBUT" | "DÉBUT" => 0x24,
+        "LEFT" | "GAUCHE" => 0x25,
+        "UP" | "HAUT" => 0x26,
+        "RIGHT" | "DROITE" => 0x27,
+        "DOWN" | "BAS" => 0x28,
+        "PRINTSCREEN" | "PRTSC" | "IMPR" => 0x2C,
+        "INSERT" | "INS" | "INSER" => 0x2D,
+        "DELETE" | "DEL" | "SUPPR" => 0x2E,
+        "LWIN" | "LWINDOWS" | "WIN" => 0x5B,
         "RWIN" | "RWINDOWS" => 0x5C,
         "APPS" | "MENUKEY" => 0x5D,
+        "NUMPADMUL" => 0x6A,
+        "NUMPADADD" => 0x6B,
+        "NUMPADSUB" => 0x6D,
+        "NUMPADDEC" => 0x6E,
+        "NUMPADDIV" => 0x6F,
         "NUMLOCK" => 0x90,
         "SCROLLLOCK" => 0x91,
+        "BROWSERBACK" => 0xA6,
+        "BROWSERFORWARD" => 0xA7,
+        "BROWSERREFRESH" => 0xA8,
+        "BROWSERHOME" => 0xAC,
         "VOLUMEMUTE" => 0xAD,
         "VOLUMEDOWN" => 0xAE,
         "VOLUMEUP" => 0xAF,
@@ -695,6 +1268,9 @@ pub fn key_to_vk(key: &str) -> Option<u16> {
         "MEDIAPREV" => 0xB1,
         "MEDIASTOP" => 0xB2,
         "MEDIAPLAY" => 0xB3,
+        "MAIL" => 0xB4,
+        "MEDIASELECT" => 0xB5,
+        "CALCULATOR" | "APP2" => 0xB7,
         "SEMICOLON" => 0xBA,
         "PLUS" | "EQUAL" => 0xBB,
         "COMMA" => 0xBC,
@@ -712,6 +1288,7 @@ pub fn key_to_vk(key: &str) -> Option<u16> {
 }
 
 /// Code virtuel d'un caractère imprimable (disposition US) et présence de Maj.
+#[allow(dead_code)]
 pub fn char_to_vk(ch: char) -> Option<(u16, bool)> {
     match ch {
         'a'..='z' => Some((0x41 + (ch as u8 - b'a') as u16, false)),
@@ -803,6 +1380,68 @@ pub fn parse_steps(spec: &str) -> Result<Vec<MacroStep>, String> {
                 }
                 steps.push(MacroStep::Text { text: rest.to_string(), hold_ms: 15 });
             }
+            "shortcut" => {
+                let mut ctrl = false;
+                let mut alt = false;
+                let mut shift = false;
+                let mut win = false;
+                let mut key = "";
+                for part in rest.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+                    match part.to_ascii_uppercase().as_str() {
+                        "CTRL" | "CONTROL" => ctrl = true,
+                        "ALT" => alt = true,
+                        "SHIFT" | "MAJ" => shift = true,
+                        "WIN" | "LWIN" | "META" => win = true,
+                        _ => key = part,
+                    }
+                }
+                if key_to_vk(key).is_none() {
+                    return Err(format!("touche de raccourci inconnue : « {rest} »"));
+                }
+                steps.push(MacroStep::Shortcut {
+                    key: key.to_ascii_uppercase(),
+                    ctrl,
+                    alt,
+                    shift,
+                    win,
+                    hold_ms: 30,
+                });
+            }
+            "app" | "launch" => {
+                if rest.is_empty() {
+                    return Err("chemin d'application vide".to_string());
+                }
+                steps.push(MacroStep::LaunchApp {
+                    path: rest.to_string(),
+                    args: String::new(),
+                });
+            }
+            "url" => {
+                if rest.is_empty() {
+                    return Err("URL vide".to_string());
+                }
+                steps.push(MacroStep::OpenUrl { url: rest.to_string() });
+            }
+            "cmd" | "shell" => {
+                if rest.is_empty() {
+                    return Err("commande vide".to_string());
+                }
+                steps.push(MacroStep::RunCommand {
+                    command: rest.to_string(),
+                    hidden: true,
+                });
+            }
+            "click" => {
+                let button = MacroMouseButton::parse(rest)
+                    .ok_or_else(|| format!("bouton souris inconnu : « {rest} »"))?;
+                steps.push(MacroStep::MouseClick { button, hold_ms: 30 });
+            }
+            "scroll" => {
+                let delta = rest
+                    .parse::<i32>()
+                    .map_err(|_| format!("delta de molette invalide : « {rest} »"))?;
+                steps.push(MacroStep::MouseScroll { delta });
+            }
             other => return Err(format!("type d'étape inconnu : « {other} »")),
         }
     }
@@ -821,7 +1460,32 @@ pub fn describe_steps(steps: &[MacroStep]) -> String {
             MacroStep::KeyDown { key } => format!("↓ {key}"),
             MacroStep::KeyUp { key } => format!("↑ {key}"),
             MacroStep::Delay { ms } => format!("pause {ms} ms"),
-            MacroStep::Text { text, .. } => format!("texte « {} »", text),
+            MacroStep::Text { text, .. } => format!("texte « {text} »"),
+            MacroStep::Shortcut { key, ctrl, alt, shift, win, .. } => {
+                let mut combo = Vec::new();
+                if *ctrl {
+                    combo.push("Ctrl");
+                }
+                if *alt {
+                    combo.push("Alt");
+                }
+                if *shift {
+                    combo.push("Maj");
+                }
+                if *win {
+                    combo.push("Win");
+                }
+                combo.push(key.as_str());
+                format!("raccourci {}", combo.join("+"))
+            }
+            MacroStep::LaunchApp { path, .. } => {
+                let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+                format!("app {name}")
+            }
+            MacroStep::OpenUrl { url } => format!("url {url}"),
+            MacroStep::RunCommand { command, .. } => format!("cmd « {command} »"),
+            MacroStep::MouseClick { button, .. } => format!("clic {}", button.label()),
+            MacroStep::MouseScroll { delta } => format!("molette {delta:+}"),
         };
         parts.push(part);
         if parts.len() >= 6 {
@@ -986,5 +1650,77 @@ mod tests {
         assert!(json.contains("\"report_rate_hz\":2000"), "json={json}");
         let back: DeviceSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.report_rate_hz, Some(2000));
+    }
+
+    #[test]
+    fn key_categories_and_french_aliases_resolve() {
+        for cat in KEY_CATEGORIES {
+            assert!(!cat.keys.is_empty(), "catégorie vide : {}", cat.name);
+            for opt in cat.keys {
+                assert!(
+                    key_to_vk(opt.vk_name).is_some(),
+                    "touche invalide dans {} : {} ({})",
+                    cat.name,
+                    opt.label,
+                    opt.vk_name
+                );
+            }
+        }
+        assert_eq!(key_to_vk("espace"), Some(0x20));
+        assert_eq!(key_to_vk("entrée"), Some(0x0D));
+        assert_eq!(key_to_vk("entree"), Some(0x0D));
+        assert_eq!(key_to_vk("échap"), Some(0x1B));
+        assert_eq!(key_to_vk("suppr"), Some(0x2E));
+        assert_eq!(key_to_vk("maj"), Some(0x10));
+        assert_eq!(key_to_vk("gauche"), Some(0x25));
+        assert_eq!(key_to_vk("haut"), Some(0x26));
+        assert_eq!(key_to_vk("droite"), Some(0x27));
+        assert_eq!(key_to_vk("bas"), Some(0x28));
+        assert_eq!(key_to_vk("impr"), Some(0x2C));
+        assert_eq!(key_to_vk("browserback"), Some(0xA6));
+        assert_eq!(key_to_vk("calculator"), Some(0xB7));
+        assert_eq!(key_to_vk("numpadmul"), Some(0x6A));
+        assert_eq!(key_to_vk("numpaddiv"), Some(0x6F));
+    }
+
+    #[test]
+    fn extended_binding_and_macro_steps_roundtrip() {
+        let binding = Binding::LaunchApp {
+            path: "wt.exe".into(),
+            args: "--title Dev".into(),
+        };
+        let json = serde_json::to_string(&binding).unwrap();
+        let back: Binding = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, binding);
+        assert_eq!(binding_label(&binding), "App : wt.exe");
+
+        let steps = parse_steps(
+            "shortcut:Ctrl+Shift+C; app:calc.exe; url:https://example.com; cmd:echo hi; click:right; scroll:-120",
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 6);
+        let serialized = serde_json::to_string(&steps).unwrap();
+        let decoded: Vec<MacroStep> = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded, steps);
+        assert!(describe_steps(&steps).contains("raccourci"));
+    }
+
+    #[test]
+    fn signal_colors_presets_and_config_defaults() {
+        assert_eq!(parse_color_name_or_hex("red"), Some([255, 32, 32]));
+        assert_eq!(parse_color_name_or_hex("vert"), Some([0, 230, 80]));
+        assert_eq!(parse_color_name_or_hex("#112233"), Some([0x11, 0x22, 0x33]));
+        assert_eq!(parse_color_name_or_hex("inconnue"), None);
+
+        for name in SIGNAL_PRESET_NAMES {
+            let sig = signal_preset(name).unwrap_or_else(|| panic!("preset manquant : {name}"));
+            assert!(!sig.display_label().is_empty());
+        }
+        assert!(signal_preset("inexistant").is_none());
+
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(legacy.rgb_api_enabled);
+        assert_eq!(legacy.rgb_api_port, DEFAULT_RGB_API_PORT);
+        assert_eq!(legacy.rgb_api_token, None);
     }
 }

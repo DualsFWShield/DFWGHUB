@@ -297,7 +297,7 @@ impl GHubApp {
             return div().into_any_element();
         };
 
-        // ---------- En-tête : titre + modes Préréglages | Freestyle | Animations ----------
+        // ---------- En-tête : titre + modes Préréglages | Freestyle | Animations | API & Signaux ----------
         let mut mode_tabs = h_flex()
             .flex_shrink_0()
             .items_center()
@@ -308,14 +308,18 @@ impl GHubApp {
             .border_color(pal.border)
             .bg(pal.panel);
         for (idx, (mode, label)) in [
-            (RgbMode::Presets, "Préréglages"),
-            (RgbMode::Freestyle, "Freestyle"),
-            (RgbMode::Animations, "Animations"),
+            (Some(RgbMode::Presets), "Préréglages"),
+            (Some(RgbMode::Freestyle), "Freestyle"),
+            (Some(RgbMode::Animations), "Animations"),
+            (None, "API & Signaux"),
         ]
         .iter()
         .enumerate()
         {
-            let selected = setting.mode == *mode;
+            let selected = match mode {
+                Some(m) => !self.rgb_tab_api && setting.mode == *m,
+                None => self.rgb_tab_api,
+            };
             let mode = *mode;
             let hover = if selected {
                 theme::accent_tint_hover()
@@ -329,7 +333,7 @@ impl GHubApp {
                     .items_center()
                     .justify_center()
                     .h(px(26.))
-                    .px(px(12.))
+                    .px(px(11.))
                     .rounded(pal.control_radius)
                     .bg(if selected {
                         theme::accent_tint()
@@ -349,7 +353,13 @@ impl GHubApp {
                     })
                     .cursor_pointer()
                     .hover(move |style| style.bg(hover))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_rgb_mode(mode, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| match mode {
+                        Some(m) => this.set_rgb_mode(m, cx),
+                        None => {
+                            this.rgb_tab_api = true;
+                            cx.notify();
+                        }
+                    }))
                     .child(*label),
             );
         }
@@ -640,7 +650,10 @@ impl GHubApp {
                 .child(div().w_full().when(win_on, |this| this.opacity(0.50)).child(controls))
         };
 
-        let left_card: Div = match setting.mode {
+        let left_card: Div = if self.rgb_tab_api {
+            self.lighting_api_card(shared, pal, window, cx)
+        } else {
+        match setting.mode {
             RgbMode::Presets => {
                 let mut effect_chips = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
                 for (index, effect) in RgbPresetEffect::ALL.iter().enumerate() {
@@ -933,11 +946,293 @@ impl GHubApp {
                     wrap_controls(body),
                 )
             }
+        }
         };
 
         // ---------- Colonne droite : aperçu interactif G502 X PLUS ----------
-        let preview_leds = preview_leds_for_setting(&setting, snap.rgb.as_ref().and_then(|r| r.live_leds));
-        let is_freestyle = setting.mode == RgbMode::Freestyle;
+        let right_card = self.lighting_preview_card(shared, &snap, &setting, pal, cx);
+        let signal_banner = self.lighting_signal_banner(shared, pal, cx);
+
+        let content = h_flex()
+            .w_full()
+            .items_start()
+            .gap(px(10.))
+            .child(div().flex_1().min_w_0().child(left_card))
+            .child(right_card);
+
+        v_flex()
+            .size_full()
+            .gap(px(10.))
+            .child(header)
+            .child(toolbar)
+            .when_some(signal_banner, |this, el| this.child(el))
+            .child(Self::scroll_area("scroll-lighting", content))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn lighting_api_card(
+        &mut self,
+        shared: &SharedState,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let api_status = &shared.rgb_api_status;
+        let status_badge = if !self.config.rgb_api_enabled {
+            badge(cx, "Désactivée", Tone::Info)
+        } else if let Some(err) = &api_status.error {
+            badge(cx, format!("Erreur : {err}"), Tone::Danger)
+        } else if api_status.listening {
+            badge(
+                cx,
+                format!("Écoute · 127.0.0.1:{}", api_status.port),
+                Tone::Success,
+            )
+        } else {
+            badge(cx, "Démarrage…", Tone::Warning)
+        };
+
+        let port_input = self.input(
+            "rgb_api_port",
+            self.rgb_api_port_edit.clone(),
+            "27150",
+            window,
+            cx,
+        );
+        let active_port = if api_status.listening {
+            api_status.port
+        } else {
+            self.config.rgb_api_port
+        };
+
+        let mut test_chips = h_flex().w_full().flex_wrap().items_center().gap(px(5.));
+        for (idx, (preset, label, color)) in [
+            ("attention", "Attention", [255, 28, 28]),
+            ("done", "Terminé", [0, 235, 85]),
+            ("working", "En cours", [0, 210, 255]),
+            ("build_ok", "Build OK", [0, 230, 80]),
+            ("build_fail", "Build échoué", [255, 24, 24]),
+            ("warning", "Avertissement", [255, 165, 0]),
+            ("notify", "Notification", [160, 70, 255]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let preset = *preset;
+            let selected = shared
+                .active_signal
+                .as_ref()
+                .is_some_and(|sig| sig.id == preset);
+            test_chips = test_chips.child(
+                color_chip(("sig-test", idx), *label, *color, selected, pal).on_click(
+                    cx.listener(move |this, _, _, cx| this.trigger_test_signal(preset, cx)),
+                ),
+            );
+        }
+        test_chips = test_chips
+            .child(
+                color_chip(
+                    "sig-test-progress",
+                    "Progression 65 %",
+                    [0, 229, 255],
+                    shared
+                        .active_signal
+                        .as_ref()
+                        .is_some_and(|sig| sig.id == "test_progress"),
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.trigger_test_progress_signal(cx);
+                })),
+            )
+            .child(
+                control_button("sig-clear-btn")
+                    .outline()
+                    .icon(icon("x"))
+                    .label("Effacer")
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_rgb_signal(cx))),
+            );
+
+        let cli_snippet = "DFWGHub signal attention --label \"Agent bloqué\"".to_string();
+        let ps_snippet = format!(
+            "Invoke-RestMethod -Method Post -Uri http://127.0.0.1:{active_port}/api/v1/rgb/signal -ContentType 'application/json' -Body '{{\"color\":\"red\",\"effect\":\"blink\",\"label\":\"Action requise\"}}'"
+        );
+        let build_snippet =
+            "cargo build; if ($LASTEXITCODE -eq 0) { DFWGHub signal build_ok } else { DFWGHub signal build_fail }"
+                .to_string();
+
+        let body = v_flex()
+            .w_full()
+            .gap(px(9.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        toggle("rgb-api-toggle", self.config.rgb_api_enabled)
+                            .label("API locale active")
+                            .accessibility_label("Activer l'API locale RGB")
+                            .on_click(Self::on_switch(cx, |this, checked, _, cx| {
+                                this.set_rgb_api_enabled(checked, cx);
+                            })),
+                    )
+                    .child(div().w(px(1.)).h(px(18.)).bg(pal.border))
+                    .child(muted("Port", pal))
+                    .child(div().w(px(82.)).child(control_input(&port_input)))
+                    .child(
+                        control_button("rgb-api-port-apply")
+                            .outline()
+                            .label("Appliquer")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_rgb_api_port(window, cx);
+                            })),
+                    ),
+            )
+            .child(divider(pal))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(5.))
+                    .child(muted("Tester un signal en direct", pal))
+                    .child(test_chips),
+            )
+            .child(divider(pal))
+            .child(self.lighting_snippet_box("copy-cli", "CLI — agent IA", cli_snippet, pal, cx))
+            .child(self.lighting_snippet_box("copy-ps", "HTTP — PowerShell", ps_snippet, pal, cx))
+            .child(self.lighting_snippet_box(
+                "copy-build",
+                "Build — succès / échec",
+                build_snippet,
+                pal,
+                cx,
+            ));
+
+        panel_header(
+            pal,
+            "API locale & Signaux RGB",
+            "radio",
+            Some(status_badge.into_any_element()),
+            body,
+        )
+    }
+
+    #[inline(never)]
+    fn lighting_snippet_box(
+        &self,
+        id_str: &'static str,
+        title: &'static str,
+        code: String,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let to_copy = code.clone();
+        v_flex()
+            .w_full()
+            .gap(px(4.))
+            .p(px(8.))
+            .rounded(pal.control_radius)
+            .border_1()
+            .border_color(pal.border)
+            .bg(theme::surface_inset())
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(muted(title, pal))
+                    .child(
+                        control_button(id_str)
+                            .ghost()
+                            .icon(icon("copy"))
+                            .label("Copier")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_snippet(title, to_copy.clone(), cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .font_family(widgets::MONO)
+                    .text_size(px(11.))
+                    .text_color(pal.text_primary)
+                    .child(code),
+            )
+    }
+
+    #[inline(never)]
+    fn lighting_signal_banner(
+        &self,
+        shared: &SharedState,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let sig = shared.active_signal.as_ref()?;
+        let rem = sig
+            .remaining_ms
+            .map(|ms| format!(" · {:.1} s", ms as f32 / 1000.0))
+            .unwrap_or_default();
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(pal.control_radius)
+                .border_1()
+                .border_color(rgb(color_u32(sig.color)).opacity(0.65))
+                .bg(rgb(color_u32(sig.color)).opacity(0.14))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(9.))
+                                .rounded_full()
+                                .bg(rgb(color_u32(sig.color))),
+                        )
+                        .child(
+                            div()
+                                .text_body()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(format!("Signal actif : {}", sig.label)),
+                        )
+                        .child(muted(
+                            format!("source {} · {}{}", sig.source, sig.effect.label(), rem),
+                            pal,
+                        ))
+                        .child(div().flex_1())
+                        .child(
+                            control_button("sig-banner-clear")
+                                .outline()
+                                .icon(icon("x"))
+                                .label("Effacer le signal")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_rgb_signal(cx);
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    #[inline(never)]
+    fn lighting_preview_card(
+        &self,
+        shared: &SharedState,
+        snap: &logi_hid::DeviceSnapshot,
+        setting: &RgbSetting,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let preview_leds =
+            preview_leds_for_setting(setting, snap.rgb.as_ref().and_then(|r| r.live_leds));
+        let is_freestyle = !self.rgb_tab_api && setting.mode == RgbMode::Freestyle;
         let mouse = img(mouse_image())
             .absolute()
             .left(px(MOUSE_X))
@@ -987,27 +1282,46 @@ impl GHubApp {
             stage = stage.child(dot);
         }
 
-        let mode_summary = match setting.mode {
-            RgbMode::Presets => format!("Préréglages · {}", setting.preset.label()),
-            RgbMode::Freestyle => {
-                if self.rgb_freestyle_brush {
-                    "Freestyle · mode pinceau".to_string()
-                } else {
-                    "Freestyle · mode sélection".to_string()
+        let mode_summary = if let Some(sig) = &shared.active_signal {
+            format!("Signal externe · {} ({})", sig.label, sig.effect.label())
+        } else if self.rgb_tab_api {
+            "API locale · signaux externes".to_string()
+        } else {
+            match setting.mode {
+                RgbMode::Presets => format!("Préréglages · {}", setting.preset.label()),
+                RgbMode::Freestyle => {
+                    if self.rgb_freestyle_brush {
+                        "Freestyle · mode pinceau".to_string()
+                    } else {
+                        "Freestyle · mode sélection".to_string()
+                    }
                 }
+                RgbMode::Animations => format!("Animation · {}", setting.animation.label()),
             }
-            RgbMode::Animations => format!("Animation · {}", setting.animation.label()),
         };
-        let status_line = if setting.enabled {
+        let status_line = if shared.active_signal.is_some() {
+            format!("{mode_summary} · prioritaire")
+        } else if setting.enabled {
             format!("{mode_summary} · actif")
         } else {
             format!("{mode_summary} · firmware")
         };
 
-        let mode_badge_label = match setting.mode {
-            RgbMode::Presets => "Préréglages",
-            RgbMode::Freestyle => "Freestyle",
-            RgbMode::Animations => "Animations",
+        let mode_badge_label = if shared.active_signal.is_some() {
+            "Signal actif"
+        } else if self.rgb_tab_api {
+            "API"
+        } else {
+            match setting.mode {
+                RgbMode::Presets => "Préréglages",
+                RgbMode::Freestyle => "Freestyle",
+                RgbMode::Animations => "Animations",
+            }
+        };
+        let mode_badge_tone = if shared.active_signal.is_some() {
+            Tone::Warning
+        } else {
+            Tone::Info
         };
         let mut led_strip = h_flex()
             .w(px(STAGE_W))
@@ -1042,14 +1356,14 @@ impl GHubApp {
             );
         }
 
-        let right_card = v_flex()
+        v_flex()
             .w(px(STAGE_W + 24.))
             .flex_shrink_0()
             .child(panel_header(
                 pal,
                 "Aperçu G502 X PLUS",
                 "mouse",
-                Some(badge(cx, mode_badge_label, Tone::Info).into_any_element()),
+                Some(badge(cx, mode_badge_label, mode_badge_tone).into_any_element()),
                 v_flex()
                     .w_full()
                     .items_center()
@@ -1057,21 +1371,6 @@ impl GHubApp {
                     .child(stage)
                     .child(led_strip)
                     .child(muted(status_line, pal)),
-            ));
-
-        let content = h_flex()
-            .w_full()
-            .items_start()
-            .gap(px(10.))
-            .child(div().flex_1().min_w_0().child(left_card))
-            .child(right_card);
-
-        v_flex()
-            .size_full()
-            .gap(px(10.))
-            .child(header)
-            .child(toolbar)
-            .child(Self::scroll_area("scroll-lighting", content))
-            .into_any_element()
+            ))
     }
 }

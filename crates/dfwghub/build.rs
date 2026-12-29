@@ -6,6 +6,8 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
+    // GPUI debug frames can exceed Windows' default 1 MB main-thread stack.
+    println!("cargo:rustc-link-arg-bins=/STACK:4194304");
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let mut parts = version
         .split('.')

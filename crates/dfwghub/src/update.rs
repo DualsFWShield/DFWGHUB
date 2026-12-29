@@ -362,29 +362,101 @@ fn install_blocking(release: &ReleaseInfo) -> UpdateStatus {
         return error("le fichier téléchargé n'est pas un exécutable Windows valide.".to_string());
     }
     // Remplacement sur place : l'exécutable en cours peut être renommé sous
-    // Windows, ce qui libère son chemin pour la nouvelle version.
-    let old = current.with_extension("exe.old");
-    let _ = std::fs::remove_file(&old);
-    if let Err(err) = std::fs::rename(&current, &old) {
-        let _ = std::fs::remove_file(&target);
-        return error(format!("remplacement de l'exécutable impossible : {err}"));
-    }
+    // Windows, ce qui libère son chemin pour la nouvelle version. Si un ancien
+    // `*.exe.old` reste verrouillé (ex. processus figé ou antivirus), on bascule
+    // sur un nom unique `*.exe.old.<pid>` pour éviter `os error 5`.
+    let backup = match stage_backup_rename(&current) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = std::fs::remove_file(&target);
+            let hint = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                " (vérifiez qu'aucune autre instance ou antivirus ne verrouille le dossier)"
+            } else {
+                ""
+            };
+            return error(format!("remplacement de l'exécutable impossible : {err}{hint}"));
+        }
+    };
     if let Err(err) = std::fs::copy(&target, &current) {
-        let _ = std::fs::rename(&old, &current);
+        let _ = std::fs::rename(&backup, &current);
         let _ = std::fs::remove_file(&target);
         return error(format!("copie de la nouvelle version impossible : {err}"));
     }
     let _ = std::fs::remove_file(&target);
     set_status(UpdateStatus::Ready { version: version.clone() });
-    match std::process::Command::new(&current).spawn() {
+    match std::process::Command::new(&current)
+        .arg("--wait-pid")
+        .arg(std::process::id().to_string())
+        .spawn()
+    {
         Ok(_) => UpdateStatus::Restarting,
         Err(err) => {
             // Retour à la version précédente : rien n'est perdu.
             let _ = std::fs::remove_file(&current);
-            let _ = std::fs::rename(&old, &current);
+            let _ = std::fs::rename(&backup, &current);
             error(format!("lancement de la nouvelle version impossible : {err}"))
         }
     }
+}
+
+/// Renomme l'exécutable courant vers `<exe>.old` ou, si ce nom est déjà
+/// verrouillé, vers un nom unique `<exe>.old.<pid>[.<n>]` dans le même dossier.
+fn stage_backup_rename(current: &Path) -> std::io::Result<std::path::PathBuf> {
+    let dir = current.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = current
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "DFWGHub.exe".to_string());
+    let base_old = dir.join(format!("{file_name}.old"));
+    let base_free = !base_old.exists() || std::fs::remove_file(&base_old).is_ok();
+    let mut last_err = None;
+    if base_free {
+        match std::fs::rename(current, &base_old) {
+            Ok(()) => return Ok(base_old),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let pid = std::process::id();
+    for attempt in 0u32..10 {
+        let candidate = if attempt == 0 {
+            dir.join(format!("{file_name}.old.{pid}"))
+        } else {
+            dir.join(format!("{file_name}.old.{pid}.{attempt}"))
+        };
+        if candidate.exists() && std::fs::remove_file(&candidate).is_err() {
+            continue;
+        }
+        match std::fs::rename(current, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "aucun nom de sauvegarde disponible",
+        )
+    }))
+}
+
+/// Supprime tous les fichiers `<exe_name>.old*` dans `dir`. Renvoie `true` s'il
+/// n'en reste plus aucun (sinon un autre processus les verrouille encore).
+fn remove_leftovers_in_dir(dir: &Path, exe_name: &str) -> bool {
+    let prefix = format!("{exe_name}.old");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let mut all_gone = true;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == prefix || name.starts_with(&format!("{prefix}.")) {
+            let path = entry.path();
+            if path.is_file() && std::fs::remove_file(&path).is_err() && path.exists() {
+                all_gone = false;
+            }
+        }
+    }
+    all_gone
 }
 
 fn looks_like_exe(path: &Path) -> bool {
@@ -396,22 +468,24 @@ fn looks_like_exe(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Supprime, après un redémarrage, l'ancien exécutable renommé `*.exe.old`.
-/// À appeler une fois au démarrage de l'interface.
+/// Supprime, après un redémarrage, les anciens exécutables renommés
+/// `*.exe.old` / `*.exe.old.<pid>`. À appeler une fois au démarrage.
 pub fn cleanup_leftover() {
     let Ok(current) = std::env::current_exe() else {
         return;
     };
-    let old = current.with_extension("exe.old");
-    if !old.exists() {
+    let Some(dir) = current.parent().map(Path::to_path_buf) else {
         return;
-    }
+    };
+    let Some(exe_name) = current.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
     let _ = std::thread::Builder::new()
         .name("dfwghub-update-cleanup".to_string())
         .spawn(move || {
             // L'ancien processus peut mettre quelques instants à se terminer.
             for _ in 0..20 {
-                if std::fs::remove_file(&old).is_ok() || !old.exists() {
+                if remove_leftovers_in_dir(&dir, &exe_name) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
@@ -737,6 +811,57 @@ mod tests {
         let json = br#"{"tag_name": "v9.0.0", "assets": [{"name": "DFWGHub-Setup-9.0.0.exe", "browser_download_url": "https://x", "size": 1}]}"#;
         assert!(matches!(interpret_release("a/b", json, "0.1.0"), UpdateStatus::Error { .. }));
         assert!(matches!(interpret_release("a/b", b"pas du json", "0.1.0"), UpdateStatus::Error { .. }));
+    }
+
+    #[test]
+    fn stage_backup_rename_falls_back_when_default_old_is_locked_and_cleanup_removes_all() {
+        let dir = std::env::temp_dir().join(format!(
+            "dfwghub-update-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        let old = dir.join("app.exe.old");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(&old, b"MZ-old").unwrap();
+
+        // Verrou exclusif sur `app.exe.old` pour reproduire `os error 5` sous Windows.
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&old)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let lock = std::fs::File::open(&old).unwrap();
+
+        let backup = stage_backup_rename(&exe).expect("le renommage doit réussir via un nom unique");
+        #[cfg(windows)]
+        assert_ne!(backup, old, "doit contourner app.exe.old verrouillé");
+        assert!(!exe.exists());
+        assert!(backup.exists());
+
+        // Pendant que `app.exe.old` est verrouillé, cleanup supprime au moins `backup`.
+        #[cfg(windows)]
+        {
+            assert!(!remove_leftovers_in_dir(&dir, "app.exe"));
+            assert!(!backup.exists());
+            assert!(old.exists());
+        }
+        drop(lock);
+
+        assert!(remove_leftovers_in_dir(&dir, "app.exe"));
+        assert!(!old.exists());
+        assert!(!backup.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Test réseau réel (WinHTTP + JSON GitHub) : à lancer avec `-- --ignored`.

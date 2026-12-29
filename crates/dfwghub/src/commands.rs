@@ -161,6 +161,50 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: MacroCmd,
     },
+    /// Envoie un signal RGB à l'instance DFWGHub active (attention, done, working, build_ok, build_fail, warning, notify, custom, clear, status)
+    Signal {
+        /// Préréglage, ou « custom », « clear », « status »
+        action: String,
+        /// Couleur (nom FR/EN ou #RRGGBB) pour « custom »
+        #[arg(long)]
+        color: Option<String>,
+        /// Couleur secondaire (nom FR/EN ou #RRGGBB)
+        #[arg(long)]
+        secondary: Option<String>,
+        /// Effet : solid, blink, flash, pulse, wave ou progress
+        #[arg(long)]
+        effect: Option<String>,
+        /// Vitesse de cycle en ms (120..10000)
+        #[arg(long)]
+        speed_ms: Option<u32>,
+        /// Luminosité en % (0..100)
+        #[arg(long)]
+        brightness: Option<u8>,
+        /// Durée avant extinction automatique en ms (0 = permanent)
+        #[arg(long)]
+        duration_ms: Option<u64>,
+        /// Progression (0.0 à 1.0) pour l'effet « progress »
+        #[arg(long)]
+        progress: Option<f32>,
+        /// Priorité (plus élevé = affiché en premier)
+        #[arg(long)]
+        priority: Option<i32>,
+        /// Identifiant du signal (permet d'effacer ou remplacer un signal précis)
+        #[arg(long)]
+        id: Option<String>,
+        /// Libellé affiché dans l'interface
+        #[arg(long)]
+        label: Option<String>,
+        /// Source du signal (ex. codex, claude, cargo)
+        #[arg(long)]
+        source: Option<String>,
+        /// Port TCP local de l'API RGB (par défaut : config ou 27150)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Jeton API facultatif
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Démarre la surveillance (remap des boutons + bascule par application) sans GUI
     Run,
 }
@@ -362,6 +406,37 @@ fn dispatch(demo: bool, index: usize, command: Commands) -> Result<(), String> {
         Commands::Config { path, json } => cmd_config(path, json),
         Commands::Profile { cmd } => cmd_profile(demo, index, cmd),
         Commands::Macro { cmd } => cmd_macro(cmd),
+        Commands::Signal {
+            action,
+            color,
+            secondary,
+            effect,
+            speed_ms,
+            brightness,
+            duration_ms,
+            progress,
+            priority,
+            id,
+            label,
+            source,
+            port,
+            token,
+        } => cmd_signal(
+            action,
+            color,
+            secondary,
+            effect,
+            speed_ms,
+            brightness,
+            duration_ms,
+            progress,
+            priority,
+            id,
+            label,
+            source,
+            port,
+            token,
+        ),
         Commands::Run => cmd_run(demo),
     }
 }
@@ -1174,10 +1249,170 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cmd_signal(
+    action: String,
+    color: Option<String>,
+    secondary: Option<String>,
+    effect: Option<String>,
+    speed_ms: Option<u32>,
+    brightness: Option<u8>,
+    duration_ms: Option<u64>,
+    progress: Option<f32>,
+    priority: Option<i32>,
+    id: Option<String>,
+    label: Option<String>,
+    source: Option<String>,
+    port: Option<u16>,
+    token: Option<String>,
+) -> Result<(), String> {
+    let config = model::load_config();
+    let api_port = port.unwrap_or(config.rgb_api_port);
+    let api_token = token.or(config.rgb_api_token);
+    let action_lc = action.trim().to_ascii_lowercase();
+    let (code, body) = match action_lc.as_str() {
+        "status" => crate::rgb_api::send_local_request(
+            api_port,
+            "GET",
+            "/api/v1/status",
+            api_token.as_deref(),
+            None,
+        )?,
+        "clear" | "off" | "reset" => {
+            let path = match id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sig_id) => format!("/api/v1/rgb/signal/{}", sig_id.trim()),
+                None => "/api/v1/rgb/signal".to_string(),
+            };
+            crate::rgb_api::send_local_request(
+                api_port,
+                "DELETE",
+                &path,
+                api_token.as_deref(),
+                None,
+            )?
+        }
+        "custom" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(v) = id {
+                obj.insert("id".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = source {
+                obj.insert("source".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = label {
+                obj.insert("label".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = color {
+                obj.insert("color".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = secondary {
+                obj.insert("secondary_color".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = effect {
+                obj.insert("effect".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = speed_ms {
+                obj.insert("speed_ms".into(), serde_json::json!(v));
+            }
+            if let Some(v) = brightness {
+                obj.insert("brightness".into(), serde_json::json!(v));
+            }
+            if let Some(v) = duration_ms {
+                obj.insert("duration_ms".into(), serde_json::json!(v));
+            }
+            if let Some(v) = progress {
+                obj.insert("progress".into(), serde_json::json!(v));
+            }
+            if let Some(v) = priority {
+                obj.insert("priority".into(), serde_json::json!(v));
+            }
+            let payload = serde_json::Value::Object(obj).to_string();
+            crate::rgb_api::send_local_request(
+                api_port,
+                "POST",
+                "/api/v1/rgb/signal",
+                api_token.as_deref(),
+                Some(&payload),
+            )?
+        }
+        preset => {
+            let mut obj = serde_json::Map::new();
+            if let Some(v) = id {
+                obj.insert("id".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = source {
+                obj.insert("source".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = label {
+                obj.insert("label".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = color {
+                obj.insert("color".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = secondary {
+                obj.insert("secondary_color".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = effect {
+                obj.insert("effect".into(), serde_json::Value::String(v));
+            }
+            if let Some(v) = speed_ms {
+                obj.insert("speed_ms".into(), serde_json::json!(v));
+            }
+            if let Some(v) = brightness {
+                obj.insert("brightness".into(), serde_json::json!(v));
+            }
+            if let Some(v) = duration_ms {
+                obj.insert("duration_ms".into(), serde_json::json!(v));
+            }
+            if let Some(v) = progress {
+                obj.insert("progress".into(), serde_json::json!(v));
+            }
+            if let Some(v) = priority {
+                obj.insert("priority".into(), serde_json::json!(v));
+            }
+            let payload = if obj.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Object(obj).to_string())
+            };
+            let path = format!("/api/v1/rgb/preset/{preset}");
+            crate::rgb_api::send_local_request(
+                api_port,
+                "POST",
+                &path,
+                api_token.as_deref(),
+                payload.as_deref(),
+            )?
+        }
+    };
+    if !(200..300).contains(&code) {
+        return Err(format!("HTTP {code} : {body}"));
+    }
+    println!("{body}");
+    Ok(())
+}
+
 fn cmd_run(demo: bool) -> Result<(), String> {
     let config = model::load_config();
+    let api_enabled = config.rgb_api_enabled;
+    let api_port = config.rgb_api_port;
+    let api_token = config.rgb_api_token.clone();
     let handle = engine::spawn(demo, config);
     let _platform = platform::start(handle.tx.clone(), handle.routing.clone(), handle.shared.clone());
+    let rgb_api = if api_enabled {
+        match crate::rgb_api::RgbApiHandle::start(handle.clone(), api_port, api_token) {
+            Ok(api) => {
+                println!("API RGB locale active sur http://127.0.0.1:{}", api.port);
+                Some(api)
+            }
+            Err(err) => {
+                eprintln!("API RGB indisponible : {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
@@ -1212,6 +1447,9 @@ fn cmd_run(demo: bool) -> Result<(), String> {
                 println!("Hook souris indisponible : {err}");
             }
         }
+    }
+    if let Some(api) = rgb_api {
+        api.shutdown();
     }
     handle.shutdown();
     println!("DFWGHub arrêté : la souris a été rendue (remap universel désactivé).");

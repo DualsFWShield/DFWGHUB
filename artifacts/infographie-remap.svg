@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-labelledby="t d">
+  <title id="t">Fonctionnement du remap universel hybride</title>
+  <desc id="d">Un bouton laissé en défaut natif garde son canal HID direct jusqu'à Windows. Un bouton remappé devient muet côté firmware et passe par l'espion 0x8110 puis le moteur DFWGHub.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#0a101b"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,1 L9,5 L0,9 z" fill="#4b6a8f"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="630" rx="28" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="628" rx="27" fill="none" stroke="#233149"/>
+
+  <text x="48" y="56" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="28" font-weight="800" fill="#f8fafc">Remap universel hybride</text>
+  <text x="48" y="82" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="14" fill="#93a6bf">Ce qui n'est pas remappé reste une entrée matérielle pure. Ce qui est remappé passe par l'espion.</text>
+  <rect x="898" y="36" width="254" height="32" rx="16" fill="#111c30" stroke="#24344f"/>
+  <text x="1025" y="57" text-anchor="middle" font-family="Consolas, ui-monospace, monospace" font-size="12" fill="#8fb3d9">11 emplacements · 0x8110</text>
+
+  <!-- Départ -->
+  <rect x="430" y="112" width="340" height="52" rx="14" fill="#12233a" stroke="#2f5a86"/>
+  <text x="600" y="144" text-anchor="middle" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="15" font-weight="700" fill="#f1f5f9">Appui sur un bouton de la souris</text>
+  <path d="M600 164 C600 190 216 182 216 202" fill="none" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M600 164 L612 202" fill="none" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M600 164 C600 190 996 182 996 202" fill="none" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Voie A -->
+  <g font-family="Segoe UI, system-ui, -apple-system, sans-serif">
+    <rect x="48" y="208" width="336" height="34" rx="17" fill="#0d2a22" stroke="#1f5f49"/>
+    <text x="216" y="230" text-anchor="middle" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#6ee7b7">DÉFAUT NATIF · HID STANDARD</text>
+
+    <rect x="48" y="254" width="336" height="62" rx="13" fill="#101a2c" stroke="#22324b"/>
+    <text x="68" y="280" font-size="13.5" font-weight="700" fill="#f1f5f9">Clics gauche/droit/molette, G4, G5</text>
+    <text x="68" y="300" font-size="11.5" fill="#93a6bf">emplacements 1 à 4 et 6</text>
+    <line x1="216" y1="316" x2="216" y2="330" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="48" y="334" width="336" height="62" rx="13" fill="#101a2c" stroke="#22324b"/>
+    <text x="68" y="360" font-size="13.5" font-weight="700" fill="#f1f5f9">Canal HID direct (1 à 5)</text>
+    <text x="68" y="380" font-size="11.5" fill="#93a6bf">le firmware émet l'entrée d'origine</text>
+    <line x1="216" y1="396" x2="216" y2="410" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="48" y="414" width="336" height="78" rx="13" fill="#0e2233" stroke="#2a5a7c"/>
+    <text x="68" y="441" font-size="13.5" font-weight="700" fill="#e2e8f0">Windows et le jeu</text>
+    <text x="68" y="461" font-size="11.5" fill="#93a6bf">reçoivent l'entrée matérielle telle quelle</text>
+    <rect x="68" y="468" width="196" height="18" rx="9" fill="#0d2a22"/>
+    <text x="166" y="481" text-anchor="middle" font-size="10" font-weight="700" fill="#6ee7b7">sans hook · sans réinjection</text>
+  </g>
+
+  <!-- Voie B -->
+  <g font-family="Segoe UI, system-ui, -apple-system, sans-serif">
+    <rect x="422" y="208" width="356" height="34" rx="17" fill="#0d2437" stroke="#1f5b7a"/>
+    <text x="600" y="230" text-anchor="middle" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#7dd3fc">REMAPPÉ DANS LE PROFIL ACTIF</text>
+
+    <rect x="422" y="254" width="356" height="62" rx="13" fill="#101a2c" stroke="#22324b"/>
+    <text x="442" y="280" font-size="13.5" font-weight="700" fill="#f1f5f9">Firmware muet (canal 0)</text>
+    <text x="442" y="300" font-size="11.5" fill="#93a6bf">rien n'atteint Windows en parallèle</text>
+    <line x1="600" y1="316" x2="600" y2="330" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="422" y="334" width="356" height="62" rx="13" fill="#101a2c" stroke="#22324b"/>
+    <text x="442" y="360" font-size="13.5" font-weight="700" fill="#f1f5f9">Espion 0x8110 → moteur</text>
+    <text x="442" y="380" font-size="11.5" fill="#93a6bf">notification des boutons tenus</text>
+    <line x1="600" y1="396" x2="600" y2="410" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="422" y="414" width="356" height="78" rx="13" fill="#0e2233" stroke="#2a5a7c"/>
+    <text x="442" y="441" font-size="13.5" font-weight="700" fill="#e2e8f0">Action DFWGHub</text>
+    <text x="442" y="461" font-size="11.5" fill="#93a6bf">touche · macro · DPI · SmartShift · profil</text>
+    <rect x="442" y="468" width="196" height="18" rx="9" fill="#0d2a22"/>
+    <text x="540" y="481" text-anchor="middle" font-size="10" font-weight="700" fill="#6ee7b7">recalculé à chaud par profil</text>
+  </g>
+
+  <!-- Voie C -->
+  <g font-family="Segoe UI, system-ui, -apple-system, sans-serif">
+    <rect x="828" y="208" width="324" height="34" rx="17" fill="#241d38" stroke="#4c3d7a"/>
+    <text x="990" y="230" text-anchor="middle" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#c4b5fd">SANS HID STANDARD</text>
+
+    <rect x="828" y="254" width="324" height="62" rx="13" fill="#101a2c" stroke="#22324b"/>
+    <text x="848" y="280" font-size="13.5" font-weight="700" fill="#f1f5f9">Pavé G, inclinaisons, G9/G8/G7</text>
+    <text x="848" y="300" font-size="11.5" fill="#93a6bf">toujours suivis par l'espion, même en défaut</text>
+    <line x1="990" y1="316" x2="990" y2="330" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="828" y="334" width="324" height="62" rx="13" fill="#101a2c" stroke="#22324b"/>
+    <text x="848" y="360" font-size="13.5" font-weight="700" fill="#f1f5f9">Espion 0x8110 → moteur</text>
+    <text x="848" y="380" font-size="11.5" fill="#93a6bf">en défaut : DFWGHub rejoue l'action native</text>
+    <line x1="990" y1="396" x2="990" y2="410" stroke="#4b6a8f" stroke-width="2" marker-end="url(#arrow)"/>
+
+    <rect x="828" y="414" width="324" height="78" rx="13" fill="#0e2233" stroke="#2a5a7c"/>
+    <text x="848" y="441" font-size="13.5" font-weight="700" fill="#e2e8f0">DPI Shift, clic X1/X2, molette…</text>
+    <text x="848" y="461" font-size="11.5" fill="#93a6bf">ou la liaison définie dans le profil actif</text>
+    <rect x="848" y="468" width="196" height="18" rx="9" fill="#0d2a22"/>
+    <text x="946" y="481" text-anchor="middle" font-size="10" font-weight="700" fill="#6ee7b7">même chemin, zéro doublon</text>
+  </g>
+
+  <!-- Pied -->
+  <rect x="48" y="520" width="540" height="64" rx="14" fill="#101a2c" stroke="#22324b"/>
+  <text x="68" y="547" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Pause ou Quitter</text>
+  <text x="68" y="568" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="11.5" fill="#93a6bf">mappage usine réécrit · mode d'origine restauré · souris rendue au firmware</text>
+
+  <rect x="612" y="520" width="540" height="64" rx="14" fill="#101a2c" stroke="#22324b"/>
+  <text x="632" y="547" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#f1f5f9">Application administrateur au premier plan (UIPI)</text>
+  <text x="632" y="568" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="11.5" fill="#93a6bf">remap suspendu, boutons natifs, reprise automatique au retour</text>
+
+  <text x="48" y="613" font-family="Segoe UI, system-ui, -apple-system, sans-serif" font-size="11.5" fill="#6f839d">Le mappage usine du profil embarqué 1 est conservé dans la souris : DFWGHub n'écrit jamais en mémoire embarquée.</text>
+</svg>

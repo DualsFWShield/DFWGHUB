@@ -10,6 +10,7 @@ mod engine;
 mod gui;
 mod model;
 mod platform;
+mod rgb_api;
 mod rgb_live;
 mod slots;
 mod tray;

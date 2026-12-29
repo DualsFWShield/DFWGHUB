@@ -56,6 +56,11 @@ pub fn send_horizontal_wheel(delta: i32) -> bool {
     imp::send_horizontal_wheel(delta)
 }
 
+/// Lance une application Windows (détachée, sans fenêtre console parasite).
+pub fn launch_app(path: &str, args: &str) -> Result<(), String> {
+    imp::launch_app(path, args)
+}
+
 /// Appuie (`down`) ou relâche une touche avec ses modificateurs (Ctrl, Alt,
 /// Maj, Win) via SendInput. Utilisé par le moteur pour les liaisons « touche »
 /// des boutons pilotés par l'espion.
@@ -263,9 +268,10 @@ mod imp {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEINPUT, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT,
+        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -274,7 +280,7 @@ mod imp {
     };
 
     use crate::engine::{Command, HostAction, RoutingState, SharedState};
-    use crate::model::{char_to_vk, key_to_vk, Binding, MacroStep};
+    use crate::model::{key_to_vk, Binding, MacroMouseButton, MacroStep};
     use super::MouseButton;
 
     pub struct PlatformHandle {
@@ -355,6 +361,100 @@ mod imp {
         }
     }
 
+    fn send_unicode_unit(unit: u16, up: bool) {
+        let mut flags: KEYBD_EVENT_FLAGS = KEYEVENTF_UNICODE;
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub(super) fn send_vertical_wheel(delta: i32) -> bool {
+        send_mouse(MOUSEEVENTF_WHEEL, delta as u32)
+    }
+
+    pub(super) fn launch_app(path: &str, args: &str) -> Result<(), String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("chemin d'application vide".to_string());
+        }
+        let mut cmd = std::process::Command::new(path);
+        let trimmed_args = args.trim();
+        if !trimmed_args.is_empty() {
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(trimmed_args);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|err| format!("lancement de « {path} » impossible : {err}"))
+    }
+
+    pub(super) fn open_url(url: &str) -> Result<(), String> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("URL vide".to_string());
+        }
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            let com_ok =
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+            let code = ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+            if com_ok {
+                CoUninitialize();
+            }
+            code
+        };
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("ouverture de « {url} » impossible (code {})", result as isize))
+        }
+    }
+
+    pub(super) fn run_shell_command(command: &str, hidden: bool) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+        let command = command.trim();
+        if command.is_empty() {
+            return Err("commande vide".to_string());
+        }
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]);
+        if hidden {
+            cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|err| format!("exécution de la commande impossible : {err}"))
+    }
+
     /// Exécute les étapes d'une macro de façon séquentielle.
     pub(super) fn run_steps(steps: &[MacroStep]) -> Result<(), String> {
         for step in steps {
@@ -379,20 +479,62 @@ mod imp {
                 MacroStep::Text { text, hold_ms } => {
                     let hold = (*hold_ms).clamp(1, 5_000) as u64;
                     for ch in text.chars() {
-                        let Some((vk, needs_shift)) = char_to_vk(ch) else {
-                            continue;
-                        };
-                        if needs_shift {
-                            send_vk(VK_SHIFT, false);
-                        }
-                        send_vk(vk, false);
-                        thread::sleep(Duration::from_millis(hold));
-                        send_vk(vk, true);
-                        if needs_shift {
-                            send_vk(VK_SHIFT, true);
+                        match ch {
+                            '\n' => {
+                                send_vk(0x0D, false);
+                                thread::sleep(Duration::from_millis(hold));
+                                send_vk(0x0D, true);
+                            }
+                            '\t' => {
+                                send_vk(0x09, false);
+                                thread::sleep(Duration::from_millis(hold));
+                                send_vk(0x09, true);
+                            }
+                            '\r' => {}
+                            other => {
+                                let mut buf = [0u16; 2];
+                                for unit in other.encode_utf16(&mut buf).iter() {
+                                    send_unicode_unit(*unit, false);
+                                }
+                                thread::sleep(Duration::from_millis(hold));
+                                for unit in other.encode_utf16(&mut buf).iter().rev() {
+                                    send_unicode_unit(*unit, true);
+                                }
+                            }
                         }
                         thread::sleep(Duration::from_millis(4));
                     }
+                }
+                MacroStep::Shortcut {
+                    key,
+                    ctrl,
+                    alt,
+                    shift,
+                    win,
+                    hold_ms,
+                } => {
+                    let vk = key_to_vk(key).ok_or_else(|| format!("touche inconnue : « {key} »"))?;
+                    send_chord(vk, *ctrl, *alt, *shift, *win, true);
+                    thread::sleep(Duration::from_millis((*hold_ms).clamp(1, 5_000) as u64));
+                    send_chord(vk, *ctrl, *alt, *shift, *win, false);
+                }
+                MacroStep::LaunchApp { path, args } => launch_app(path, args)?,
+                MacroStep::OpenUrl { url } => open_url(url)?,
+                MacroStep::RunCommand { command, hidden } => run_shell_command(command, *hidden)?,
+                MacroStep::MouseClick { button, hold_ms } => {
+                    let btn = match button {
+                        MacroMouseButton::Left => MouseButton::Left,
+                        MacroMouseButton::Right => MouseButton::Right,
+                        MacroMouseButton::Middle => MouseButton::Middle,
+                        MacroMouseButton::X1 => MouseButton::X1,
+                        MacroMouseButton::X2 => MouseButton::X2,
+                    };
+                    send_mouse_button(btn, true);
+                    thread::sleep(Duration::from_millis((*hold_ms).clamp(1, 5_000) as u64));
+                    send_mouse_button(btn, false);
+                }
+                MacroStep::MouseScroll { delta } => {
+                    send_vertical_wheel(*delta);
                 }
             }
         }
@@ -553,6 +695,14 @@ mod imp {
                         });
                     }
                 }
+                1
+            }
+            Binding::LaunchApp { path, args } if down => {
+                let path = path.clone();
+                let args = args.clone();
+                thread::spawn(move || {
+                    let _ = launch_app(&path, &args);
+                });
                 1
             }
             Binding::DpiCycle if down => {
@@ -1223,6 +1373,22 @@ mod imp {
 
     pub(super) fn send_horizontal_wheel(_delta: i32) -> bool {
         true
+    }
+
+    pub(super) fn send_vertical_wheel(_delta: i32) -> bool {
+        true
+    }
+
+    pub(super) fn launch_app(_path: &str, _args: &str) -> Result<(), String> {
+        Err("lancement d'application disponible uniquement sous Windows".to_string())
+    }
+
+    pub(super) fn open_url(_url: &str) -> Result<(), String> {
+        Err("ouverture d'URL disponible uniquement sous Windows".to_string())
+    }
+
+    pub(super) fn run_shell_command(_command: &str, _hidden: bool) -> Result<(), String> {
+        Err("exécution shell disponible uniquement sous Windows".to_string())
     }
 
     pub(super) fn foreground_blocks_injection() -> bool {

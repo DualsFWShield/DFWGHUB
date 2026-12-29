@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::devops::{discover_devices, ManagedDevice};
 use crate::model::{
     self, Binding, Config, MacroDef, RgbAnimationKind, RgbMode, RgbPresetEffect, RgbSetting,
-    DEFAULT_PROFILE,
+    RgbSignal, SignalEffect, DEFAULT_PROFILE,
 };
 use crate::platform::{self, MouseButton};
 use crate::rgb_live;
@@ -61,6 +61,37 @@ pub enum EnginePhase {
     Ready,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveSignalInfo {
+    pub id: String,
+    pub source: String,
+    pub label: String,
+    pub effect: SignalEffect,
+    pub color: [u8; 3],
+    pub priority: i32,
+    pub remaining_ms: Option<u64>,
+    pub active_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbApiStatus {
+    pub enabled: bool,
+    pub listening: bool,
+    pub port: u16,
+    pub error: Option<String>,
+}
+
+impl Default for RgbApiStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listening: false,
+            port: crate::model::DEFAULT_RGB_API_PORT,
+            error: None,
+        }
+    }
+}
+
 /// État partagé entre le moteur et l'interface (ou la commande run).
 #[derive(Debug, Clone)]
 pub struct SharedState {
@@ -83,6 +114,10 @@ pub struct SharedState {
     /// réinjectés (exécutée en administrateur) : le remap universel est
     /// suspendu tant qu'elle garde le focus.
     pub remap_suspended: Option<String>,
+    /// Signal RGB externe actuellement prioritaire (API HTTP / CLI / agent IA).
+    pub active_signal: Option<ActiveSignalInfo>,
+    /// État du serveur HTTP local de l'API RGB.
+    pub rgb_api_status: RgbApiStatus,
     /// Sonde de test (mappage + mode relus sur le périphérique simulé).
     #[cfg(test)]
     pub test_probe: Option<TestProbe>,
@@ -116,6 +151,8 @@ impl SharedState {
             remap_device: None,
             remap_error: None,
             remap_suspended: None,
+            active_signal: None,
+            rgb_api_status: RgbApiStatus::default(),
             #[cfg(test)]
             test_probe: None,
         }
@@ -160,6 +197,12 @@ pub enum Command {
     SetRgb { device: usize, zone: u8, color: [u8; 3] },
     ApplyRgb { device: usize, setting: RgbSetting },
     ReleaseRgb { device: usize },
+    /// Active ou remplace un signal RGB externe temporaire (priorité sur l'éclairage normal).
+    SetRgbSignal(RgbSignal),
+    /// Efface un signal externe (`Some(id)`) ou tous les signaux (`None`).
+    ClearRgbSignal(Option<String>),
+    /// Met à jour l'état publié du serveur HTTP local RGB.
+    SetRgbApiStatus(RgbApiStatus),
     ApplyProfile { device: usize, name: String },
     /// Message libre à ajouter au journal (retour d'action de l'interface).
     HostNotice { level: LogLevel, message: String },
@@ -244,6 +287,11 @@ pub fn spawn(demo: bool, mut config: Config) -> EngineHandle {
                 rgb_live: None,
                 rgb_claimed: HashSet::new(),
                 rgb_active: HashMap::new(),
+                rgb_signals: HashMap::new(),
+                rgb_signal_seq: 0,
+                rgb_signal_last_frame: None,
+                rgb_signal_last_sent: Instant::now(),
+                rgb_signal_last_recover: Instant::now(),
                 rgb_restore_onboard: HashMap::new(),
                 user_forced_onboard: HashSet::new(),
                 fg_blocks_injection: false,
@@ -280,6 +328,14 @@ struct Worker {
     rgb_claimed: HashSet<usize>,
     /// Dernier réglage RGB actif par périphérique (restauré par le watchdog / remap).
     rgb_active: HashMap<usize, RgbSetting>,
+    /// Signaux RGB externes actifs (indexés par `id`, priorité puis plus récent).
+    rgb_signals: HashMap<String, ActiveSignal>,
+    /// Compteur monotone pour départager les signaux de même priorité.
+    rgb_signal_seq: u64,
+    /// Dernière trame envoyée pour le signal actif (évite les écritures HID redondantes).
+    rgb_signal_last_frame: Option<[[u8; 3]; 8]>,
+    rgb_signal_last_sent: Instant,
+    rgb_signal_last_recover: Instant,
     /// Profil embarqué d'origine mémorisé avant la première prise de contrôle RGB.
     rgb_restore_onboard: HashMap<usize, Option<u8>>,
     /// Périphériques volontairement passés en mode embarqué par l'utilisateur.
@@ -316,6 +372,15 @@ enum LiveRgbKind {
     Pulsar,
     ScreenSampler,
     AudioVisualizer,
+}
+
+/// Signal externe vivant côté moteur.
+#[derive(Debug, Clone)]
+struct ActiveSignal {
+    signal: RgbSignal,
+    started: Instant,
+    expires_at: Option<Instant>,
+    seq: u64,
 }
 
 /// État d'une boucle d'animation RGB temps réel côté hôte.
@@ -398,11 +463,17 @@ impl Worker {
                 next_battery_poll = now + BATTERY_POLL_INTERVAL;
                 self.refresh_batteries();
             }
-            if self.rgb_live.is_some() && now >= next_rgb_tick {
+            if !self.rgb_signals.is_empty() && now >= next_rgb_tick {
+                next_rgb_tick = now + RGB_LIVE_INTERVAL;
+                self.tick_rgb_signals();
+            } else if self.rgb_live.is_some() && now >= next_rgb_tick {
                 next_rgb_tick = now + RGB_LIVE_INTERVAL;
                 self.tick_rgb_live();
             }
-            if !self.rgb_active.is_empty() && now >= next_rgb_watchdog {
+            if !self.rgb_active.is_empty()
+                && self.rgb_signals.is_empty()
+                && now >= next_rgb_watchdog
+            {
                 next_rgb_watchdog = now + RGB_WATCHDOG_INTERVAL;
                 self.check_rgb_watchdog();
             }
@@ -420,7 +491,7 @@ impl Worker {
                     self.poll_spy(10);
                 }
             } else {
-                let wait = if self.rgb_live.is_some() {
+                let wait = if self.rgb_live.is_some() || !self.rgb_signals.is_empty() {
                     Duration::from_millis(45)
                 } else {
                     Duration::from_millis(150)
@@ -443,6 +514,7 @@ impl Worker {
         }
         // Rendre l'éclairage RGB réclamé avant l'arrêt.
         self.rgb_live = None;
+        self.rgb_signals.clear();
         self.rgb_active.clear();
         let remap_dev = self.remap.as_ref().map(|r| r.device);
         let claimed: Vec<usize> = self.rgb_claimed.drain().collect();
@@ -626,6 +698,11 @@ impl Worker {
             Command::SetRgb { device, zone, color } => self.op_set_rgb(device, zone, color),
             Command::ApplyRgb { device, setting } => self.op_apply_rgb(device, setting),
             Command::ReleaseRgb { device } => self.op_release_rgb(device),
+            Command::SetRgbSignal(signal) => self.op_set_rgb_signal(signal),
+            Command::ClearRgbSignal(id) => self.op_clear_rgb_signal(id),
+            Command::SetRgbApiStatus(status) => {
+                self.shared.lock().unwrap().rgb_api_status = status;
+            }
             Command::ApplyProfile { device, name } => {
                 self.switch_profile(&name, true);
                 if device != 0 && self.config.profile(&name).is_some() {
@@ -1246,6 +1323,18 @@ impl Worker {
                     let _ = platform::run_macro(&steps);
                 });
             }
+            Binding::LaunchApp { path, args } => {
+                let name = Self::slot_name(slot);
+                if path.trim().is_empty() {
+                    self.log(LogLevel::Warn, format!("{name} : chemin d'application vide."));
+                    return;
+                }
+                let path = path.clone();
+                let args = args.clone();
+                thread::spawn(move || {
+                    let _ = platform::launch_app(&path, &args);
+                });
+            }
             Binding::DpiCycle => self.dpi_step(1),
             Binding::SmartShiftToggle => self.toggle_smart_shift(),
             Binding::ProfileNext => {
@@ -1618,14 +1707,167 @@ impl Worker {
     }
 
     fn op_apply_rgb(&mut self, device: usize, setting: RgbSetting) {
+        self.rgb_active.insert(device, setting.normalized());
+        if !self.rgb_signals.is_empty() {
+            // Un signal externe est prioritaire : on mémorise le réglage normal
+            // qui sera restauré dès la fin des signaux.
+            return;
+        }
         self.apply_rgb_internal(device, setting, false);
     }
 
     fn reapply_active_rgb(&mut self, device: usize) {
+        if !self.rgb_signals.is_empty() {
+            self.rgb_signal_last_frame = None;
+            self.tick_rgb_signals();
+            return;
+        }
         let Some(setting) = self.rgb_active.get(&device).copied() else {
             return;
         };
         self.apply_rgb_internal(device, setting, true);
+    }
+
+    fn winning_signal(&self) -> Option<&ActiveSignal> {
+        self.rgb_signals
+            .values()
+            .max_by_key(|entry| (entry.signal.priority, entry.seq))
+    }
+
+    fn publish_active_signal(&self) {
+        let now = Instant::now();
+        let count = self.rgb_signals.len();
+        let info = self.winning_signal().map(|entry| ActiveSignalInfo {
+            id: entry.signal.id.clone(),
+            source: entry.signal.source.clone(),
+            label: entry.signal.display_label(),
+            effect: entry.signal.effect,
+            color: entry.signal.color,
+            priority: entry.signal.priority,
+            remaining_ms: entry
+                .expires_at
+                .map(|deadline| deadline.saturating_duration_since(now).as_millis() as u64),
+            active_count: count,
+        });
+        self.shared.lock().unwrap().active_signal = info;
+    }
+
+    fn op_set_rgb_signal(&mut self, raw: RgbSignal) {
+        let signal = raw.normalized();
+        let now = Instant::now();
+        let expires_at = signal
+            .duration_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| now + Duration::from_millis(ms));
+        self.rgb_signal_seq = self.rgb_signal_seq.saturating_add(1);
+        let label = signal.display_label();
+        let id = signal.id.clone();
+        self.rgb_signals.insert(
+            id.clone(),
+            ActiveSignal {
+                signal,
+                started: now,
+                expires_at,
+                seq: self.rgb_signal_seq,
+            },
+        );
+        self.rgb_signal_last_frame = None;
+        self.rgb_signal_last_recover = now - Duration::from_secs(2);
+        // Met en pause la boucle live normale pendant la durée du signal.
+        self.rgb_live = None;
+        self.remember_onboard_before_rgb(0);
+        if let Some(dev) = self.devices.get_mut(0) {
+            if let Ok(true) = dev.ops.rgb_prepare_per_led() {
+                self.rgb_claimed.insert(0);
+            }
+        }
+        self.publish_active_signal();
+        self.tick_rgb_signals();
+        self.log(LogLevel::Info, format!("Signal RGB actif : {label} (id « {id} »)."));
+    }
+
+    fn op_clear_rgb_signal(&mut self, id: Option<String>) {
+        let was_active = !self.rgb_signals.is_empty();
+        match id {
+            Some(target) => {
+                self.rgb_signals.remove(&target);
+            }
+            None => {
+                self.rgb_signals.clear();
+            }
+        }
+        self.rgb_signal_last_frame = None;
+        self.publish_active_signal();
+        if was_active && self.rgb_signals.is_empty() {
+            self.restore_after_signals();
+            self.log(LogLevel::Info, "Signal RGB effacé : éclairage normal restauré.");
+        } else if !self.rgb_signals.is_empty() {
+            self.tick_rgb_signals();
+        }
+    }
+
+    fn restore_after_signals(&mut self) {
+        if let Some(setting) = self.rgb_active.get(&0).copied() {
+            self.apply_rgb_internal(0, setting, true);
+        } else {
+            self.op_release_rgb(0);
+        }
+    }
+
+    fn tick_rgb_signals(&mut self) {
+        let now = Instant::now();
+        let before = self.rgb_signals.len();
+        self.rgb_signals
+            .retain(|_, entry| entry.expires_at.is_none_or(|deadline| deadline > now));
+        if self.rgb_signals.is_empty() {
+            self.rgb_signal_last_frame = None;
+            self.publish_active_signal();
+            if before > 0 {
+                self.restore_after_signals();
+                self.log(LogLevel::Info, "Signal RGB terminé : éclairage normal restauré.");
+            }
+            return;
+        }
+        let Some((signal, elapsed)) = self
+            .winning_signal()
+            .map(|entry| (entry.signal.clone(), entry.started.elapsed().as_secs_f32()))
+        else {
+            return;
+        };
+        let frame = rgb_live::render_signal_frame(&signal, elapsed);
+        let should_send = self.rgb_signal_last_frame != Some(frame)
+            || self.rgb_signal_last_sent.elapsed() >= Duration::from_secs(2);
+        if should_send {
+            let led_ids = self.rgb_led_ids_for(0);
+            let pairs = Self::map_leds_to_ids(&led_ids, &frame);
+            let mut need_reprepare = false;
+            if let Some(dev) = self.devices.get_mut(0) {
+                if !self.rgb_claimed.contains(&0) {
+                    need_reprepare = true;
+                }
+                if need_reprepare && self.rgb_signal_last_recover.elapsed() >= Duration::from_secs(1)
+                {
+                    self.rgb_signal_last_recover = now;
+                    if let Ok(true) = dev.ops.rgb_prepare_per_led() {
+                        self.rgb_claimed.insert(0);
+                    }
+                }
+                if let Ok(true) = dev.ops.rgb_set_per_led_frame(&pairs, need_reprepare) {
+                    self.rgb_signal_last_sent = now;
+                }
+            }
+            if self.rgb_signal_last_frame != Some(frame) {
+                self.rgb_signal_last_frame = Some(frame);
+                self.update_snapshot(0, |snapshot| {
+                    if let Some(rgb) = snapshot.rgb.as_mut() {
+                        rgb.mode = 1;
+                        rgb.last_color = Some(frame[0]);
+                        rgb.live_leds = Some(frame);
+                    }
+                });
+            }
+        }
+        self.publish_active_signal();
     }
 
     fn remember_onboard_before_rgb(&mut self, device: usize) {
@@ -1986,6 +2228,9 @@ impl Worker {
     }
 
     fn check_rgb_watchdog(&mut self) {
+        if !self.rgb_signals.is_empty() {
+            return;
+        }
         let active: Vec<(usize, RgbSetting)> = self
             .rgb_active
             .iter()
@@ -2017,6 +2262,9 @@ impl Worker {
     }
 
     fn tick_rgb_live(&mut self) {
+        if !self.rgb_signals.is_empty() {
+            return;
+        }
         let Some(mut live) = self.rgb_live.take() else {
             return;
         };
@@ -2820,6 +3068,70 @@ mod tests {
         });
         assert!(wait_until(&handle, Duration::from_secs(5), |s| {
             s.snapshots[0].report_rate.as_ref().map(|r| r.current_hz) == Some(2000)
+        }));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn rgb_signal_overrides_and_restores_normal_rgb() {
+        let handle = ready_engine(true, Config::default());
+        let normal_leds = [[0, 120, 255]; 8];
+        let normal = RgbSetting {
+            mode: RgbMode::Freestyle,
+            freestyle_leds: normal_leds,
+            brightness: 100,
+            enabled: true,
+            ..RgbSetting::default()
+        };
+        handle.send(Command::ApplyRgb {
+            device: 0,
+            setting: normal,
+        });
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.snapshots[0].rgb.as_ref().and_then(|r| r.live_leds) == Some(normal_leds)
+        }));
+
+        // Signal prioritaire rouge fixe.
+        let red_sig = RgbSignal {
+            id: "alert".into(),
+            source: "test".into(),
+            label: Some("Alerte test".into()),
+            color: [255, 0, 0],
+            effect: SignalEffect::Solid,
+            brightness: 100,
+            priority: 100,
+            ..RgbSignal::default()
+        };
+        handle.send(Command::SetRgbSignal(red_sig));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_signal.as_ref().map(|a| a.id.as_str()) == Some("alert")
+                && s.snapshots[0].rgb.as_ref().and_then(|r| r.live_leds) == Some([[255, 0, 0]; 8])
+        }));
+
+        // Effacement → restauration automatique de l'éclairage normal.
+        handle.send(Command::ClearRgbSignal(Some("alert".into())));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_signal.is_none()
+                && s.snapshots[0].rgb.as_ref().and_then(|r| r.live_leds) == Some(normal_leds)
+        }));
+
+        // Auto-expiration courte.
+        let temp = RgbSignal {
+            id: "temp".into(),
+            source: "test".into(),
+            color: [0, 255, 0],
+            effect: SignalEffect::Solid,
+            duration_ms: Some(180),
+            ..RgbSignal::default()
+        };
+        handle.send(Command::SetRgbSignal(temp));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_signal.as_ref().map(|a| a.id.as_str()) == Some("temp")
+        }));
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| {
+            s.active_signal.is_none()
+                && s.snapshots[0].rgb.as_ref().and_then(|r| r.live_leds) == Some(normal_leds)
         }));
 
         handle.shutdown();

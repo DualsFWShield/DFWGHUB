@@ -34,7 +34,7 @@ use super::widgets::{
 };
 use super::{BINDING_KINDS, GHubApp, STEP_KINDS, binding_kind, step_kind};
 use crate::engine::SharedState;
-use crate::model::{self, Binding, DEFAULT_PROFILE, MacroStep, Profile};
+use crate::model::{self, Binding, DEFAULT_PROFILE, MacroMouseButton, MacroStep, Profile};
 use crate::platform;
 
 /// Dimensions logiques de la scène « souris » (en px).
@@ -1267,15 +1267,149 @@ impl GHubApp {
                                 .text_body()
                                 .text_color(pal.text_danger)
                                 .child(format!(
-                                    "Touche inconnue : « {key} ». Exemples valides : F13, A, ESPACE, MEDIAPLAY, LWIN."
+                                    "Touche inconnue : « {key} ». Choisissez dans la liste ci-dessous ou saisissez F13, A, ESPACE, MEDIAPLAY, LWIN."
                                 )),
                         );
-                    } else {
-                        body = body.child(muted(
-                            "Maintient la touche (et les modificateurs) tant que le bouton est pressé.",
-                            pal,
-                        ));
                     }
+                    // Sélecteur direct par catégories : choix en 1 clic.
+                    let cat_idx = self.buttons_key_cat.min(model::KEY_CATEGORIES.len() - 1);
+                    let mut cat_row = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+                    for (idx, cat) in model::KEY_CATEGORIES.iter().enumerate() {
+                        cat_row = cat_row.child(
+                            chip(
+                                format!("key-cat-{cid:04x}-{idx}"),
+                                cat.name,
+                                idx == cat_idx,
+                                pal,
+                            )
+                            .h(px(22.))
+                            .px(px(7.))
+                            .text_size(px(11.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.buttons_key_cat = idx;
+                                cx.notify();
+                            })),
+                        );
+                    }
+                    let current_vk = model::key_to_vk(key);
+                    let mut keys_grid = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+                    for (k_idx, opt) in model::KEY_CATEGORIES[cat_idx].keys.iter().enumerate() {
+                        let opt_vk = model::key_to_vk(opt.vk_name);
+                        let is_selected = current_vk.is_some() && current_vk == opt_vk;
+                        let vk_name = opt.vk_name;
+                        keys_grid = keys_grid.child(
+                            chip(
+                                format!("key-opt-{cid:04x}-{cat_idx}-{k_idx}"),
+                                opt.label,
+                                is_selected,
+                                pal,
+                            )
+                            .h(px(22.))
+                            .px(px(7.))
+                            .text_size(px(11.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_binding_key(cid, vk_name, window, cx);
+                            })),
+                        );
+                    }
+                    body = body.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .p(px(8.))
+                            .rounded(pal.control_radius)
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(theme::surface_inset())
+                            .child(cat_row)
+                            .child(divider(pal))
+                            .child(keys_grid),
+                    );
+                }
+                Binding::LaunchApp { path, args } => {
+                    let path_key = format!("binding_app_path:{cid:04x}");
+                    let args_key = format!("binding_app_args:{cid:04x}");
+                    self.set_input_if_changed(
+                        &path_key,
+                        path.clone(),
+                        "ex. wt.exe ou C:\\...\\app.exe",
+                        window,
+                        cx,
+                    );
+                    self.set_input_if_changed(
+                        &args_key,
+                        args.clone(),
+                        "arguments facultatifs",
+                        window,
+                        cx,
+                    );
+                    let path_input = self.input(
+                        &path_key,
+                        path.clone(),
+                        "ex. wt.exe ou C:\\...\\app.exe",
+                        window,
+                        cx,
+                    );
+                    let args_input = self.input(
+                        &args_key,
+                        args.clone(),
+                        "arguments facultatifs",
+                        window,
+                        cx,
+                    );
+                    let mut quick = h_flex().w_full().flex_wrap().items_center().gap(px(4.));
+                    for (idx, (label, exe, default_args)) in [
+                        ("Terminal", "wt.exe", ""),
+                        ("Calculatrice", "calc.exe", ""),
+                        ("Explorateur", "explorer.exe", ""),
+                        ("Bloc-notes", "notepad.exe", ""),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let exe = *exe;
+                        let default_args = *default_args;
+                        quick = quick.child(
+                            chip(
+                                format!("app-preset-{cid:04x}-{idx}"),
+                                *label,
+                                path.eq_ignore_ascii_case(exe),
+                                pal,
+                            )
+                            .h(px(22.))
+                            .px(px(7.))
+                            .text_size(px(11.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_binding_app_preset(cid, exe, default_args, window, cx);
+                            })),
+                        );
+                    }
+                    body = body.child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(muted("Exécutable", pal))
+                                    .child(div().flex_1().min_w(px(140.)).child(control_input(&path_input))),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(muted("Arguments", pal))
+                                    .child(div().flex_1().min_w(px(140.)).child(control_input(&args_input))),
+                            )
+                            .child(quick)
+                            .child(muted(
+                                "Lance l'application à chaque appui sur le bouton.",
+                                pal,
+                            )),
+                    );
                 }
                 Binding::Macro { macro_id } => {
                     let mut row = h_flex().w_full().flex_wrap().items_center().gap_2();
@@ -1359,7 +1493,7 @@ impl GHubApp {
             .w_full()
             .gap_2()
             .child(muted(
-                "Une macro est une suite de touches, pauses et textes envoyée au poste par DFWGHub (touches synthétiques Windows). Elle peut être lancée manuellement ou liée à un bouton remappable. Les touches sont désignées par leur nom (ex. F13, A, ESPACE, MEDIAPLAY, CTRL) et le texte est tapé en disposition US.",
+                "Combinez touches, raccourcis, texte Unicode (AZERTY/accents), pauses, lancement d'apps, URLs, commandes PowerShell, clics et molette.",
                 pal,
             ));
         let macro_input = self.input(
@@ -1506,18 +1640,84 @@ impl GHubApp {
                 let key_key = format!("step_key:{id}:{index}");
                 let text_key = format!("step_text:{id}:{index}");
                 let ms_key = format!("step_ms:{id}:{index}");
-                let (key_val, text_val, ms_val) = match step {
-                    MacroStep::Tap { key, hold_ms } => {
-                        (Some(key.clone()), None, Some(hold_ms.to_string()))
-                    }
-                    MacroStep::KeyDown { key } | MacroStep::KeyUp { key } => {
-                        (Some(key.clone()), None, None)
-                    }
-                    MacroStep::Delay { ms } => (None, None, Some(ms.to_string())),
-                    MacroStep::Text { text, hold_ms } => {
-                        (None, Some(text.clone()), Some(hold_ms.to_string()))
-                    }
-                };
+                let path_key = format!("step_path:{id}:{index}");
+                let args_key = format!("step_args:{id}:{index}");
+                let url_key = format!("step_url:{id}:{index}");
+                let cmd_key = format!("step_cmd:{id}:{index}");
+                let delta_key = format!("step_delta:{id}:{index}");
+                let (key_val, text_val, ms_val, path_val, args_val, url_val, cmd_val, delta_val) =
+                    match step {
+                        MacroStep::Tap { key, hold_ms }
+                        | MacroStep::Shortcut { key, hold_ms, .. } => (
+                            Some(key.clone()),
+                            None,
+                            Some(hold_ms.to_string()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                        MacroStep::KeyDown { key } | MacroStep::KeyUp { key } => {
+                            (Some(key.clone()), None, None, None, None, None, None, None)
+                        }
+                        MacroStep::Delay { ms } => {
+                            (None, None, Some(ms.to_string()), None, None, None, None, None)
+                        }
+                        MacroStep::Text { text, hold_ms } => (
+                            None,
+                            Some(text.clone()),
+                            Some(hold_ms.to_string()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                        MacroStep::LaunchApp { path, args } => (
+                            None,
+                            None,
+                            None,
+                            Some(path.clone()),
+                            Some(args.clone()),
+                            None,
+                            None,
+                            None,
+                        ),
+                        MacroStep::OpenUrl { url } => {
+                            (None, None, None, None, None, Some(url.clone()), None, None)
+                        }
+                        MacroStep::RunCommand { command, .. } => (
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(command.clone()),
+                            None,
+                        ),
+                        MacroStep::MouseClick { hold_ms, .. } => (
+                            None,
+                            None,
+                            Some(hold_ms.to_string()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                        MacroStep::MouseScroll { delta } => (
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(delta.to_string()),
+                        ),
+                    };
                 if resync {
                     if let Some(value) = &key_val {
                         self.set_input_if_changed(
@@ -1532,7 +1732,7 @@ impl GHubApp {
                         self.set_input_if_changed(
                             &text_key,
                             value.clone(),
-                            "texte à taper (disposition US)",
+                            "texte Unicode (AZERTY & accents)",
                             window,
                             cx,
                         );
@@ -1540,103 +1740,288 @@ impl GHubApp {
                     if let Some(value) = &ms_val {
                         self.set_input_if_changed(&ms_key, value.clone(), "ms", window, cx);
                     }
+                    if let Some(value) = &path_val {
+                        self.set_input_if_changed(
+                            &path_key,
+                            value.clone(),
+                            "ex. wt.exe",
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some(value) = &args_val {
+                        self.set_input_if_changed(
+                            &args_key,
+                            value.clone(),
+                            "arguments",
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some(value) = &url_val {
+                        self.set_input_if_changed(
+                            &url_key,
+                            value.clone(),
+                            "https://...",
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some(value) = &cmd_val {
+                        self.set_input_if_changed(
+                            &cmd_key,
+                            value.clone(),
+                            "commande PowerShell",
+                            window,
+                            cx,
+                        );
+                    }
+                    if let Some(value) = &delta_val {
+                        self.set_input_if_changed(
+                            &delta_key,
+                            value.clone(),
+                            "-120",
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 let key_input = key_val.map(|value| {
                     self.input(&key_key, value, "ex. F13, A, ESPACE", window, cx)
                 });
                 let text_input = text_val.map(|value| {
-                    self.input(&text_key, value, "texte à taper (disposition US)", window, cx)
+                    self.input(&text_key, value, "texte Unicode (AZERTY & accents)", window, cx)
                 });
                 let ms_input = ms_val.map(|value| self.input(&ms_key, value, "ms", window, cx));
+                let path_input = path_val.map(|value| {
+                    self.input(&path_key, value, "ex. wt.exe", window, cx)
+                });
+                let args_input = args_val.map(|value| {
+                    self.input(&args_key, value, "arguments", window, cx)
+                });
+                let url_input = url_val.map(|value| {
+                    self.input(&url_key, value, "https://...", window, cx)
+                });
+                let cmd_input = cmd_val.map(|value| {
+                    self.input(&cmd_key, value, "commande PowerShell", window, cx)
+                });
+                let delta_input = delta_val.map(|value| {
+                    self.input(&delta_key, value, "-120", window, cx)
+                });
 
-                let mut row = h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(22.))
-                            .flex_shrink_0()
-                            .font_family(MONO)
-                            .text_caption()
-                            .text_color(pal.text_muted)
-                            .child(format!("{}.", index + 1)),
-                    );
                 let current_kind = step_kind(step);
+                let mut kind_bar = h_flex().flex_1().min_w_0().flex_wrap().items_center().gap(px(3.));
                 for (kind, label) in STEP_KINDS.iter().enumerate() {
                     let selected = kind == current_kind;
-                    row = row.child(
+                    kind_bar = kind_bar.child(
                         chip(
                             format!("step-kind-{id}-{index}-{kind}"),
                             *label,
                             selected,
                             pal,
                         )
+                        .h(px(20.))
+                        .px(px(6.))
+                        .text_size(px(10.5))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.convert_step_kind(index, kind, cx)
                         })),
                     );
                 }
+
+                let mut params = h_flex().w_full().flex_wrap().items_center().gap_2();
                 match step {
                     MacroStep::Tap { .. } => {
                         if let Some(input) = &key_input {
-                            row = row.child(div().w(px(140.)).child(control_input(input)));
+                            params = params.child(div().w(px(140.)).child(control_input(input)));
                         }
-                        row = row.child(muted("pendant", pal));
+                        params = params.child(muted("pendant", pal));
                         if let Some(input) = &ms_input {
-                            row = row
+                            params = params
                                 .child(div().w(px(64.)).child(control_input(input)))
                                 .child(muted("ms", pal));
                         }
                     }
                     MacroStep::KeyDown { .. } | MacroStep::KeyUp { .. } => {
                         if let Some(input) = &key_input {
-                            row = row.child(div().w(px(140.)).child(control_input(input)));
+                            params = params.child(div().w(px(140.)).child(control_input(input)));
                         }
                     }
                     MacroStep::Delay { .. } => {
-                        row = row.child(muted("attendre", pal));
+                        params = params.child(muted("attendre", pal));
                         if let Some(input) = &ms_input {
-                            row = row
+                            params = params
                                 .child(div().w(px(84.)).child(control_input(input)))
                                 .child(muted("ms", pal));
                         }
                     }
                     MacroStep::Text { .. } => {
                         if let Some(input) = &text_input {
-                            row = row.child(div().w(px(220.)).child(control_input(input)));
+                            params = params
+                                .child(div().flex_1().min_w(px(180.)).child(control_input(input)));
                         }
-                        row = row.child(muted("par caractère", pal));
+                        params = params.child(muted("ms/car.", pal));
                         if let Some(input) = &ms_input {
-                            row = row
-                                .child(div().w(px(64.)).child(control_input(input)))
+                            params = params.child(div().w(px(58.)).child(control_input(input)));
+                        }
+                    }
+                    MacroStep::Shortcut {
+                        ctrl,
+                        alt,
+                        shift,
+                        win,
+                        ..
+                    } => {
+                        for (which, label, checked) in [
+                            (0usize, "Ctrl", *ctrl),
+                            (1, "Alt", *alt),
+                            (2, "Maj", *shift),
+                            (3, "Win", *win),
+                        ] {
+                            params = params.child(
+                                chip(
+                                    format!("step-mod-{id}-{index}-{which}"),
+                                    label,
+                                    checked,
+                                    pal,
+                                )
+                                .h(px(22.))
+                                .px(px(7.))
+                                .text_size(px(11.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_step_modifier(index, which, !checked, cx);
+                                })),
+                            );
+                        }
+                        if let Some(input) = &key_input {
+                            params = params.child(div().w(px(110.)).child(control_input(input)));
+                        }
+                        if let Some(input) = &ms_input {
+                            params = params
+                                .child(div().w(px(56.)).child(control_input(input)))
                                 .child(muted("ms", pal));
                         }
                     }
+                    MacroStep::LaunchApp { .. } => {
+                        params = params.child(muted("App", pal));
+                        if let Some(input) = &path_input {
+                            params = params
+                                .child(div().flex_1().min_w(px(140.)).child(control_input(input)));
+                        }
+                        if let Some(input) = &args_input {
+                            params = params.child(div().w(px(140.)).child(control_input(input)));
+                        }
+                    }
+                    MacroStep::OpenUrl { .. } => {
+                        params = params.child(muted("URL", pal));
+                        if let Some(input) = &url_input {
+                            params = params
+                                .child(div().flex_1().min_w(px(200.)).child(control_input(input)));
+                        }
+                    }
+                    MacroStep::RunCommand { hidden, .. } => {
+                        params = params.child(muted("PS", pal));
+                        if let Some(input) = &cmd_input {
+                            params = params
+                                .child(div().flex_1().min_w(px(180.)).child(control_input(input)));
+                        }
+                        let hidden_val = *hidden;
+                        params = params.child(
+                            toggle(format!("step-hidden-{id}-{index}"), hidden_val)
+                                .label("Masquée")
+                                .accessibility_label("Masquer la console PowerShell")
+                                .on_click(Self::on_switch(cx, move |this, val, _, cx| {
+                                    this.set_step_hidden(index, val, cx);
+                                })),
+                        );
+                    }
+                    MacroStep::MouseClick { button, .. } => {
+                        for (b_idx, btn) in MacroMouseButton::ALL.iter().enumerate() {
+                            let btn = *btn;
+                            params = params.child(
+                                chip(
+                                    format!("step-btn-{id}-{index}-{b_idx}"),
+                                    btn.label(),
+                                    *button == btn,
+                                    pal,
+                                )
+                                .h(px(22.))
+                                .px(px(7.))
+                                .text_size(px(11.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_step_mouse_button(index, btn, cx);
+                                })),
+                            );
+                        }
+                        if let Some(input) = &ms_input {
+                            params = params
+                                .child(div().w(px(56.)).child(control_input(input)))
+                                .child(muted("ms", pal));
+                        }
+                    }
+                    MacroStep::MouseScroll { .. } => {
+                        params = params.child(muted("Delta (+haut / −bas)", pal));
+                        if let Some(input) = &delta_input {
+                            params = params.child(div().w(px(84.)).child(control_input(input)));
+                        }
+                    }
                 }
-                row = row.child(
-                    control_button(format!("step-remove-{id}-{index}"))
-                        .ghost()
-                        .icon(icon("x"))
-                        .tooltip("Retirer cette étape")
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_step(index, cx))),
-                );
-                editor = editor.child(row);
+
+                let step_card = v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .p(px(8.))
+                    .rounded(pal.control_radius)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.panel)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(22.))
+                                    .flex_shrink_0()
+                                    .font_family(MONO)
+                                    .text_caption()
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{}.", index + 1)),
+                            )
+                            .child(kind_bar)
+                            .child(
+                                control_button(format!("step-remove-{id}-{index}"))
+                                    .ghost()
+                                    .icon(icon("x"))
+                                    .tooltip("Retirer cette étape")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_step(index, cx)
+                                    })),
+                            ),
+                    )
+                    .child(params);
+                editor = editor.child(step_card);
             }
 
             let mut add_row = h_flex()
                 .w_full()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
+                .gap(px(5.))
                 .child(muted("Ajouter :", pal));
             for (kind, label) in [
-                (0usize, "+ Appui (tap)"),
+                (0usize, "+ Appui"),
+                (5, "+ Raccourci"),
+                (4, "+ Texte"),
+                (3, "+ Pause"),
+                (6, "+ App"),
+                (7, "+ URL"),
+                (8, "+ Commande"),
+                (9, "+ Clic"),
+                (10, "+ Molette"),
                 (1, "+ Maintenir"),
                 (2, "+ Relâcher"),
-                (3, "+ Pause"),
-                (4, "+ Texte"),
             ] {
                 add_row = add_row.child(
                     control_button(("step-add", kind))

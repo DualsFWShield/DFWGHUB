@@ -31,10 +31,12 @@ use logi_hid::DeviceSnapshot;
 
 use crate::engine::{Command, EngineHandle, EnginePhase, LogLevel, SharedState};
 use crate::model::{
-    self, Binding, Config, MacroDef, MacroStep, Profile, RgbAnimationKind, RgbMode,
-    RgbPresetEffect, RgbSetting, SmartShiftSetting, DEFAULT_PROFILE,
+    self, Binding, Config, MacroDef, MacroMouseButton, MacroStep, Profile, RgbAnimationKind,
+    RgbMode, RgbPresetEffect, RgbSetting, RgbSignal, SignalEffect, SmartShiftSetting,
+    DEFAULT_PROFILE,
 };
 use crate::platform::{self, PlatformHandle};
+use crate::rgb_api::RgbApiHandle;
 use crate::rgb_live;
 use crate::update::{self, UpdateStatus};
 
@@ -145,6 +147,8 @@ fn resolve_window_placement(
 struct RuntimeInner {
     engine: EngineHandle,
     _platform: PlatformHandle,
+    rgb_api: RefCell<Option<RgbApiHandle>>,
+    rgb_api_cfg: RefCell<(bool, u16, Option<String>)>,
     demo: bool,
     tray_error: Option<String>,
     ui: RefCell<UiMemory>,
@@ -163,6 +167,8 @@ impl Runtime {
         Self(Rc::new(RuntimeInner {
             engine,
             _platform: platform_handle,
+            rgb_api: RefCell::new(None),
+            rgb_api_cfg: RefCell::new((false, model::DEFAULT_RGB_API_PORT, None)),
             demo,
             tray_error,
             ui: RefCell::new(UiMemory {
@@ -176,6 +182,60 @@ impl Runtime {
                 trim_pending: false,
             }),
         }))
+    }
+
+    fn sync_rgb_api(&self, config: &Config) {
+        let desired = (
+            config.rgb_api_enabled,
+            config.rgb_api_port,
+            config.rgb_api_token.clone(),
+        );
+        let current = self.0.rgb_api_cfg.borrow().clone();
+        if current == desired
+            && (desired.0 == self.0.rgb_api.borrow().is_some())
+        {
+            return;
+        }
+        if let Some(old) = self.0.rgb_api.borrow_mut().take() {
+            old.shutdown();
+        }
+        *self.0.rgb_api_cfg.borrow_mut() = desired.clone();
+        if !desired.0 {
+            self.0.engine.send(Command::SetRgbApiStatus(
+                crate::engine::RgbApiStatus {
+                    enabled: false,
+                    listening: false,
+                    port: desired.1,
+                    error: None,
+                },
+            ));
+            return;
+        }
+        match RgbApiHandle::start(self.0.engine.clone(), desired.1, desired.2) {
+            Ok(handle) => {
+                *self.0.rgb_api.borrow_mut() = Some(handle);
+            }
+            Err(err) => {
+                self.0.engine.send(Command::SetRgbApiStatus(
+                    crate::engine::RgbApiStatus {
+                        enabled: true,
+                        listening: false,
+                        port: desired.1,
+                        error: Some(err.clone()),
+                    },
+                ));
+                self.0.engine.send(Command::HostNotice {
+                    level: LogLevel::Warn,
+                    message: format!("API RGB locale : {err}"),
+                });
+            }
+        }
+    }
+
+    fn shutdown_rgb_api(&self) {
+        if let Some(api) = self.0.rgb_api.borrow_mut().take() {
+            api.shutdown();
+        }
     }
 
     fn live_app(&self) -> Option<Entity<GHubApp>> {
@@ -384,6 +444,8 @@ pub fn run(demo: bool, start_minimized: bool) -> Result<(), String> {
     // Copie conservée hors de la closure pour rendre la souris à la sortie.
     let engine_for_shutdown = engine.clone();
     let runtime = Runtime::new(engine, platform_handle, demo, tray_error);
+    runtime.sync_rgb_api(&config);
+    let runtime_for_shutdown = runtime.clone();
 
     let app = gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -433,6 +495,7 @@ pub fn run(demo: bool, start_minimized: bool) -> Result<(), String> {
 
     // Quelle que soit la façon dont l'interface s'arrête, le moteur doit
     // d'abord rendre la souris (fin du remap universel) avant la sortie.
+    runtime_for_shutdown.shutdown_rgb_api();
     engine_for_shutdown.shutdown();
 
     let error = open_error.borrow_mut().take();
@@ -469,6 +532,7 @@ pub struct GHubApp {
     buttons_section: usize,
     buttons_selected: u16,
     buttons_diagram_side: bool,
+    buttons_key_cat: usize,
     profile_name: String,
     macro_idx: usize,
     new_macro_name: String,
@@ -484,6 +548,8 @@ pub struct GHubApp {
     rgb_win_lighting: Option<bool>,
     rgb_conflicts: Vec<String>,
     rgb_conflicts_checked: Instant,
+    rgb_tab_api: bool,
+    rgb_api_port_edit: String,
     // Onglet Profils & applications.
     new_profile_name: String,
     profile_rename: String,
@@ -532,6 +598,7 @@ impl GHubApp {
         })
         .detach();
         let update_repo_edit = config.update_repo.clone().unwrap_or_default();
+        let rgb_api_port_edit = config.rgb_api_port.to_string();
         let engine = runtime.0.engine.clone();
         let demo = runtime.0.demo;
         let tray_error = runtime.0.tray_error.clone();
@@ -592,6 +659,7 @@ impl GHubApp {
             buttons_section: 0,
             buttons_selected: 0x0052,
             buttons_diagram_side: false,
+            buttons_key_cat: 0,
             profile_name,
             macro_idx: 0,
             new_macro_name: String::new(),
@@ -614,6 +682,8 @@ impl GHubApp {
                 rgb_live::detect_rgb_conflicts()
             },
             rgb_conflicts_checked: Instant::now(),
+            rgb_tab_api: false,
+            rgb_api_port_edit,
             new_profile_name: String::new(),
             profile_rename: String::new(),
             profile_rename_key: String::new(),
@@ -659,6 +729,7 @@ impl GHubApp {
             buttons_section: 0,
             buttons_selected: 0x0052,
             buttons_diagram_side: false,
+            buttons_key_cat: 0,
             profile_name: DEFAULT_PROFILE.to_string(),
             macro_idx: 0,
             new_macro_name: String::new(),
@@ -673,6 +744,8 @@ impl GHubApp {
             rgb_win_lighting: None,
             rgb_conflicts: Vec::new(),
             rgb_conflicts_checked: Instant::now(),
+            rgb_tab_api: false,
+            rgb_api_port_edit: model::DEFAULT_RGB_API_PORT.to_string(),
             new_profile_name: String::new(),
             profile_rename: String::new(),
             profile_rename_key: String::new(),
@@ -700,6 +773,7 @@ impl GHubApp {
         };
         self.engine
             .send(Command::UpdateConfig(Box::new(self.config.clone())));
+        self.runtime.sync_rgb_api(&self.config);
     }
 
     fn toast(&mut self, level: LogLevel, message: impl Into<String>) {
@@ -964,6 +1038,7 @@ impl GHubApp {
                     self.commit();
                 }
             }
+            "rgb_api_port" => self.rgb_api_port_edit = value,
             _ if key.starts_with("step_key:") => {
                 if let Some((macro_id, index)) = parse_step_key(key, "step_key:") {
                     let mut changed = false;
@@ -972,7 +1047,8 @@ impl GHubApp {
                             let slot = match step {
                                 MacroStep::Tap { key, .. }
                                 | MacroStep::KeyDown { key }
-                                | MacroStep::KeyUp { key } => Some(key),
+                                | MacroStep::KeyUp { key }
+                                | MacroStep::Shortcut { key, .. } => Some(key),
                                 _ => None,
                             };
                             if let Some(slot) = slot {
@@ -985,6 +1061,95 @@ impl GHubApp {
                     }
                     if changed {
                         self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("step_path:") => {
+                if let Some((macro_id, index)) = parse_step_key(key, "step_path:") {
+                    let mut changed = false;
+                    if let Some(macro_def) = self.config.macros.iter_mut().find(|m| m.id == macro_id) {
+                        if let Some(MacroStep::LaunchApp { path, .. }) = macro_def.steps.get_mut(index) {
+                            if *path != value {
+                                *path = value;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("step_args:") => {
+                if let Some((macro_id, index)) = parse_step_key(key, "step_args:") {
+                    let mut changed = false;
+                    if let Some(macro_def) = self.config.macros.iter_mut().find(|m| m.id == macro_id) {
+                        if let Some(MacroStep::LaunchApp { args, .. }) = macro_def.steps.get_mut(index) {
+                            if *args != value {
+                                *args = value;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("step_url:") => {
+                if let Some((macro_id, index)) = parse_step_key(key, "step_url:") {
+                    let mut changed = false;
+                    if let Some(macro_def) = self.config.macros.iter_mut().find(|m| m.id == macro_id) {
+                        if let Some(MacroStep::OpenUrl { url }) = macro_def.steps.get_mut(index) {
+                            if *url != value {
+                                *url = value;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("step_cmd:") => {
+                if let Some((macro_id, index)) = parse_step_key(key, "step_cmd:") {
+                    let mut changed = false;
+                    if let Some(macro_def) = self.config.macros.iter_mut().find(|m| m.id == macro_id) {
+                        if let Some(MacroStep::RunCommand { command, .. }) =
+                            macro_def.steps.get_mut(index)
+                        {
+                            if *command != value {
+                                *command = value;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("step_delta:") => {
+                if let Some((macro_id, index)) = parse_step_key(key, "step_delta:") {
+                    if let Ok(parsed) = value.trim().parse::<i32>() {
+                        let mut changed = false;
+                        if let Some(macro_def) =
+                            self.config.macros.iter_mut().find(|m| m.id == macro_id)
+                        {
+                            if let Some(MacroStep::MouseScroll { delta }) =
+                                macro_def.steps.get_mut(index)
+                            {
+                                let clamped = parsed.clamp(-2400, 2400);
+                                if *delta != clamped {
+                                    *delta = clamped;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            self.commit();
+                        }
                     }
                 }
             }
@@ -1012,7 +1177,9 @@ impl GHubApp {
                             if let Some(step) = macro_def.steps.get_mut(index) {
                                 match step {
                                     MacroStep::Tap { hold_ms, .. }
-                                    | MacroStep::Text { hold_ms, .. } => {
+                                    | MacroStep::Text { hold_ms, .. }
+                                    | MacroStep::Shortcut { hold_ms, .. }
+                                    | MacroStep::MouseClick { hold_ms, .. } => {
                                         let v = parsed.clamp(1, 2000);
                                         if *hold_ms != v {
                                             *hold_ms = v;
@@ -1033,6 +1200,42 @@ impl GHubApp {
                         if changed {
                             self.commit();
                         }
+                    }
+                }
+            }
+            _ if key.starts_with("binding_app_path:") => {
+                let cid_text = &key["binding_app_path:".len()..];
+                if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
+                    let name = self.profile_name.clone();
+                    let mut changed = false;
+                    if let Some(profile) = self.config.profile_mut(&name) {
+                        if let Some(Binding::LaunchApp { path, .. }) = profile.buttons.get_mut(&cid) {
+                            if *path != value {
+                                *path = value;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.commit();
+                    }
+                }
+            }
+            _ if key.starts_with("binding_app_args:") => {
+                let cid_text = &key["binding_app_args:".len()..];
+                if let Ok(cid) = u16::from_str_radix(cid_text, 16) {
+                    let name = self.profile_name.clone();
+                    let mut changed = false;
+                    if let Some(profile) = self.config.profile_mut(&name) {
+                        if let Some(Binding::LaunchApp { args, .. }) = profile.buttons.get_mut(&cid) {
+                            if *args != value {
+                                *args = value;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.commit();
                     }
                 }
             }
@@ -1068,6 +1271,7 @@ impl GHubApp {
             "macro_new" => self.create_macro(window, cx),
             "profile_new" => self.create_profile(window, cx),
             "update_repo" => self.save_update_repo(window, cx),
+            "rgb_api_port" => self.apply_rgb_api_port(window, cx),
             "rgb_hex" | "rgb_hex2" => {
                 if let Some((_, setting)) = self.rgb_setting.clone() {
                     self.rgb_hex_edit = model::format_rgb(setting.color);
@@ -1569,6 +1773,150 @@ impl GHubApp {
         cx.notify();
     }
 
+    fn set_binding_key(
+        &mut self,
+        cid: u16,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.profile_name.clone();
+        let mut changed = false;
+        if let Some(profile) = self.config.profile_mut(&name) {
+            if let Some(Binding::Key { key: slot, .. }) = profile.buttons.get_mut(&cid) {
+                if *slot != key {
+                    *slot = key.to_string();
+                    changed = true;
+                }
+            }
+        }
+        let input_key = format!("binding_key:{cid:04x}");
+        self.set_input_if_changed(&input_key, key.to_string(), "ex. F13, A, ESPACE", window, cx);
+        if changed {
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn set_binding_app_preset(
+        &mut self,
+        cid: u16,
+        path: &str,
+        args: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.profile_name.clone();
+        let mut changed = false;
+        if let Some(profile) = self.config.profile_mut(&name) {
+            if let Some(Binding::LaunchApp {
+                path: slot_path,
+                args: slot_args,
+            }) = profile.buttons.get_mut(&cid)
+            {
+                if slot_path != path || slot_args != args {
+                    *slot_path = path.to_string();
+                    *slot_args = args.to_string();
+                    changed = true;
+                }
+            }
+        }
+        self.set_input_if_changed(
+            &format!("binding_app_path:{cid:04x}"),
+            path.to_string(),
+            "ex. wt.exe ou C:\\...\\app.exe",
+            window,
+            cx,
+        );
+        self.set_input_if_changed(
+            &format!("binding_app_args:{cid:04x}"),
+            args.to_string(),
+            "arguments facultatifs",
+            window,
+            cx,
+        );
+        if changed {
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn set_step_modifier(
+        &mut self,
+        index: usize,
+        which: usize,
+        value: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(macro_def) = self.config.macros.get_mut(self.macro_idx) {
+            if let Some(MacroStep::Shortcut {
+                ctrl,
+                alt,
+                shift,
+                win,
+                ..
+            }) = macro_def.steps.get_mut(index)
+            {
+                let slot = match which {
+                    0 => ctrl,
+                    1 => alt,
+                    2 => shift,
+                    _ => win,
+                };
+                if *slot != value {
+                    *slot = value;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn set_step_hidden(&mut self, index: usize, hidden: bool, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(macro_def) = self.config.macros.get_mut(self.macro_idx) {
+            if let Some(MacroStep::RunCommand { hidden: slot, .. }) =
+                macro_def.steps.get_mut(index)
+            {
+                if *slot != hidden {
+                    *slot = hidden;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn set_step_mouse_button(
+        &mut self,
+        index: usize,
+        button: MacroMouseButton,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(macro_def) = self.config.macros.get_mut(self.macro_idx) {
+            if let Some(MacroStep::MouseClick { button: slot, .. }) =
+                macro_def.steps.get_mut(index)
+            {
+                if *slot != button {
+                    *slot = button;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.commit();
+        }
+        cx.notify();
+    }
+
     fn set_binding_macro(&mut self, cid: u16, macro_id: String, cx: &mut Context<Self>) {
         let name = self.profile_name.clone();
         let mut changed = false;
@@ -1809,6 +2157,7 @@ impl GHubApp {
     }
 
     fn set_rgb_mode(&mut self, mode: RgbMode, cx: &mut Context<Self>) {
+        self.rgb_tab_api = false;
         if !self.ensure_lightsync_control(cx) {
             cx.notify();
             return;
@@ -1819,6 +2168,65 @@ impl GHubApp {
             }
         }
         self.apply_rgb_setting(cx);
+    }
+
+    fn set_rgb_api_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.rgb_api_enabled != enabled {
+            self.config.rgb_api_enabled = enabled;
+            self.commit();
+        }
+        cx.notify();
+    }
+
+    fn apply_rgb_api_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.rgb_api_port_edit.trim().parse::<u16>() {
+            Ok(port) if port >= 1024 => {
+                self.config.rgb_api_port = port;
+                self.rgb_api_port_edit = port.to_string();
+                self.set_input_if_changed("rgb_api_port", port.to_string(), "27150", window, cx);
+                self.commit();
+            }
+            _ => {
+                self.notice = Some("Port API invalide (attendu : 1024 à 65535).".to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_test_signal(&mut self, preset: &str, cx: &mut Context<Self>) {
+        if let Some(signal) = model::signal_preset(preset) {
+            self.engine.send(Command::SetRgbSignal(signal));
+        }
+        cx.notify();
+    }
+
+    fn trigger_test_progress_signal(&mut self, cx: &mut Context<Self>) {
+        self.engine.send(Command::SetRgbSignal(RgbSignal {
+            id: "test_progress".into(),
+            source: "ui".into(),
+            label: Some("Progression 65 %".into()),
+            color: [0, 229, 255],
+            secondary_color: Some([12, 24, 38]),
+            effect: SignalEffect::Progress,
+            speed_ms: 800,
+            brightness: 100,
+            duration_ms: Some(10_000),
+            priority: 80,
+            progress: Some(0.65),
+            leds: None,
+        }));
+        cx.notify();
+    }
+
+    fn clear_rgb_signal(&mut self, cx: &mut Context<Self>) {
+        self.engine.send(Command::ClearRgbSignal(None));
+        cx.notify();
+    }
+
+    fn copy_snippet(&mut self, label: &str, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast(LogLevel::Ok, format!("Copié : {label}."));
+        cx.notify();
     }
 
     fn set_rgb_preset_effect(&mut self, effect: RgbPresetEffect, cx: &mut Context<Self>) {
@@ -2771,11 +3179,12 @@ pub(super) fn level_tone(level: LogLevel) -> Tone {
     }
 }
 
-pub(super) const BINDING_KINDS: [&str; 7] = [
+pub(super) const BINDING_KINDS: [&str; 8] = [
     "Défaut (natif)",
     "Désactivé",
     "Touche / raccourci",
     "Macro",
+    "Lancer une app",
     "Palier DPI suivant",
     "Basculer SmartShift",
     "Profil suivant",
@@ -2787,9 +3196,10 @@ pub(super) fn binding_kind(binding: &Binding) -> usize {
         Binding::Disabled => 1,
         Binding::Key { .. } => 2,
         Binding::Macro { .. } => 3,
-        Binding::DpiCycle => 4,
-        Binding::SmartShiftToggle => 5,
-        Binding::ProfileNext => 6,
+        Binding::LaunchApp { .. } => 4,
+        Binding::DpiCycle => 5,
+        Binding::SmartShiftToggle => 6,
+        Binding::ProfileNext => 7,
     }
 }
 
@@ -2817,18 +3227,31 @@ pub(super) fn binding_from_kind(
                 macro_id: macros.first().map(|(id, _)| id.clone()).unwrap_or_default(),
             },
         },
-        4 => Binding::DpiCycle,
-        5 => Binding::SmartShiftToggle,
+        4 => match current {
+            Binding::LaunchApp { .. } => current.clone(),
+            _ => Binding::LaunchApp {
+                path: "wt.exe".to_string(),
+                args: String::new(),
+            },
+        },
+        5 => Binding::DpiCycle,
+        6 => Binding::SmartShiftToggle,
         _ => Binding::ProfileNext,
     }
 }
 
-pub(super) const STEP_KINDS: [&str; 5] = [
-    "Appui (tap)",
+pub(super) const STEP_KINDS: [&str; 11] = [
+    "Appui",
     "Maintenir",
     "Relâcher",
     "Pause",
     "Texte",
+    "Raccourci",
+    "Lancer app",
+    "Ouvrir URL",
+    "Commande",
+    "Clic souris",
+    "Molette",
 ];
 
 pub(super) fn step_kind(step: &MacroStep) -> usize {
@@ -2838,6 +3261,12 @@ pub(super) fn step_kind(step: &MacroStep) -> usize {
         MacroStep::KeyUp { .. } => 2,
         MacroStep::Delay { .. } => 3,
         MacroStep::Text { .. } => 4,
+        MacroStep::Shortcut { .. } => 5,
+        MacroStep::LaunchApp { .. } => 6,
+        MacroStep::OpenUrl { .. } => 7,
+        MacroStep::RunCommand { .. } => 8,
+        MacroStep::MouseClick { .. } => 9,
+        MacroStep::MouseScroll { .. } => 10,
     }
 }
 
@@ -2854,10 +3283,34 @@ pub(super) fn new_step(kind: usize) -> MacroStep {
             key: "F13".to_string(),
         },
         3 => MacroStep::Delay { ms: 100 },
-        _ => MacroStep::Text {
+        4 => MacroStep::Text {
             text: String::new(),
             hold_ms: 10,
         },
+        5 => MacroStep::Shortcut {
+            key: "C".to_string(),
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            hold_ms: 30,
+        },
+        6 => MacroStep::LaunchApp {
+            path: "wt.exe".to_string(),
+            args: String::new(),
+        },
+        7 => MacroStep::OpenUrl {
+            url: "https://".to_string(),
+        },
+        8 => MacroStep::RunCommand {
+            command: String::new(),
+            hidden: true,
+        },
+        9 => MacroStep::MouseClick {
+            button: MacroMouseButton::Left,
+            hold_ms: 30,
+        },
+        _ => MacroStep::MouseScroll { delta: -120 },
     }
 }
 
@@ -2867,13 +3320,17 @@ pub(super) fn convert_step(step: &MacroStep, kind: usize) -> MacroStep {
         return step.clone();
     }
     let key = match step {
-        MacroStep::Tap { key, .. } | MacroStep::KeyDown { key } | MacroStep::KeyUp { key } => {
-            key.clone()
-        }
+        MacroStep::Tap { key, .. }
+        | MacroStep::KeyDown { key }
+        | MacroStep::KeyUp { key }
+        | MacroStep::Shortcut { key, .. } => key.clone(),
         _ => "F13".to_string(),
     };
     let ms = match step {
-        MacroStep::Tap { hold_ms, .. } | MacroStep::Text { hold_ms, .. } => *hold_ms,
+        MacroStep::Tap { hold_ms, .. }
+        | MacroStep::Text { hold_ms, .. }
+        | MacroStep::Shortcut { hold_ms, .. }
+        | MacroStep::MouseClick { hold_ms, .. } => *hold_ms,
         MacroStep::Delay { ms } => *ms,
         _ => 20,
     };
@@ -2885,10 +3342,34 @@ pub(super) fn convert_step(step: &MacroStep, kind: usize) -> MacroStep {
         1 => MacroStep::KeyDown { key },
         2 => MacroStep::KeyUp { key },
         3 => MacroStep::Delay { ms: ms.max(1) },
-        _ => MacroStep::Text {
+        4 => MacroStep::Text {
             text: String::new(),
             hold_ms: 10,
         },
+        5 => MacroStep::Shortcut {
+            key,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            hold_ms: ms.max(1),
+        },
+        6 => MacroStep::LaunchApp {
+            path: "wt.exe".to_string(),
+            args: String::new(),
+        },
+        7 => MacroStep::OpenUrl {
+            url: "https://".to_string(),
+        },
+        8 => MacroStep::RunCommand {
+            command: String::new(),
+            hidden: true,
+        },
+        9 => MacroStep::MouseClick {
+            button: MacroMouseButton::Left,
+            hold_ms: ms.max(1),
+        },
+        _ => MacroStep::MouseScroll { delta: -120 },
     }
 }
 
