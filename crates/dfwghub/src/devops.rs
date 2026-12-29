@@ -1,6 +1,6 @@
 use logi_hid::{
     BatteryInfo, Device, DeviceDescriptor, DeviceSnapshot, DpiInfo, OnboardInfo, ReportRateInfo,
-    Result, RgbZoneEffect, SmartShiftInfo, Transport,
+    Result, RgbDiagInfo, RgbZoneEffect, SmartShiftInfo, Transport,
 };
 
 /// Opérations exposées par un périphérique, réel ou simulé.
@@ -20,6 +20,15 @@ pub trait DeviceOps: Send {
     fn rgb_prepare_per_led(&mut self) -> Result<bool>;
     fn rgb_set_per_led_frame(&mut self, leds: &[(u8, [u8; 3])], settle: bool) -> Result<bool>;
     fn rgb_release(&mut self) -> Result<bool>;
+    #[allow(dead_code)]
+    fn rgb_sw_control(&mut self) -> Result<Option<(u8, u8)>>;
+    #[allow(dead_code)]
+    fn rgb_timers(&mut self) -> Result<Option<(u16, u16)>>;
+    #[allow(dead_code)]
+    fn rgb_wake(&mut self) -> Result<bool>;
+    #[allow(dead_code)]
+    fn rgb_power_mode(&mut self) -> Result<Option<u8>>;
+    fn rgb_diag(&mut self) -> Result<RgbDiagInfo>;
     /// Index de la fonction « espion de boutons » (0x8110), s'il existe.
     fn spy_index(&mut self) -> Result<Option<u8>>;
     /// Mappage des emplacements (un octet par emplacement, n° de bouton HID).
@@ -87,6 +96,26 @@ impl<T: Transport + Send> DeviceOps for Device<T> {
 
     fn rgb_release(&mut self) -> Result<bool> {
         Device::rgb_release(self)
+    }
+
+    fn rgb_sw_control(&mut self) -> Result<Option<(u8, u8)>> {
+        Device::rgb_sw_control(self)
+    }
+
+    fn rgb_timers(&mut self) -> Result<Option<(u16, u16)>> {
+        Device::rgb_timers(self)
+    }
+
+    fn rgb_wake(&mut self) -> Result<bool> {
+        Device::rgb_wake(self)
+    }
+
+    fn rgb_power_mode(&mut self) -> Result<Option<u8>> {
+        Device::rgb_power_mode(self)
+    }
+
+    fn rgb_diag(&mut self) -> Result<RgbDiagInfo> {
+        Device::rgb_diag(self)
     }
 
     fn spy_index(&mut self) -> Result<Option<u8>> {

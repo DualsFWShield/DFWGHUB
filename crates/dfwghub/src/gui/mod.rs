@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -377,6 +377,8 @@ pub struct GHubApp {
     rgb_freestyle_brush: bool,
     rgb_selected_leds: [bool; 8],
     rgb_win_lighting: Option<bool>,
+    rgb_conflicts: Vec<String>,
+    rgb_conflicts_checked: Instant,
     // Onglet Profils & applications.
     new_profile_name: String,
     profile_rename: String,
@@ -461,6 +463,8 @@ impl GHubApp {
             rgb_freestyle_brush: false,
             rgb_selected_leds: [true; 8],
             rgb_win_lighting: rgb_live::windows_dynamic_lighting_enabled(),
+            rgb_conflicts: rgb_live::detect_rgb_conflicts(),
+            rgb_conflicts_checked: Instant::now(),
             new_profile_name: String::new(),
             profile_rename: String::new(),
             profile_rename_key: String::new(),
@@ -514,6 +518,8 @@ impl GHubApp {
             rgb_freestyle_brush: false,
             rgb_selected_leds: [true; 8],
             rgb_win_lighting: None,
+            rgb_conflicts: Vec::new(),
+            rgb_conflicts_checked: Instant::now(),
             new_profile_name: String::new(),
             profile_rename: String::new(),
             profile_rename_key: String::new(),
@@ -555,6 +561,8 @@ impl GHubApp {
         self.notice = None;
         if tab == Tab::Lighting {
             self.rgb_win_lighting = rgb_live::windows_dynamic_lighting_enabled();
+            self.rgb_conflicts = rgb_live::detect_rgb_conflicts();
+            self.rgb_conflicts_checked = Instant::now();
         }
         self.runtime.0.ui.borrow_mut().tab = Some(tab);
         cx.notify();
@@ -1371,12 +1379,19 @@ impl GHubApp {
     }
 
     fn set_rgb_preset(&mut self, color: [u8; 3], window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, setting)) = self.rgb_setting.as_mut() {
+        let auto_apply = if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.color = color;
-        }
+            setting.mode != RgbMode::Freestyle
+        } else {
+            false
+        };
         self.rgb_hex_edit = model::format_rgb(color);
         self.set_input_if_changed("rgb_hex", self.rgb_hex_edit.clone(), "#0066FF", window, cx);
-        cx.notify();
+        if auto_apply {
+            self.apply_rgb_setting(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn set_rgb_secondary_preset(
@@ -1385,12 +1400,19 @@ impl GHubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, setting)) = self.rgb_setting.as_mut() {
+        let auto_apply = if let Some((_, setting)) = self.rgb_setting.as_mut() {
             setting.secondary_color = color;
-        }
+            setting.mode != RgbMode::Freestyle
+        } else {
+            false
+        };
         self.rgb_hex2_edit = model::format_rgb(color);
         self.set_input_if_changed("rgb_hex2", self.rgb_hex2_edit.clone(), "#A03CFF", window, cx);
-        cx.notify();
+        if auto_apply {
+            self.apply_rgb_setting(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn set_rgb_mode(&mut self, mode: RgbMode, cx: &mut Context<Self>) {

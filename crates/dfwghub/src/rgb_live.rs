@@ -129,6 +129,31 @@ pub fn render_animation_frame(
     out
 }
 
+/// Calcule une trame 8 LEDs pour un effet « Vague de couleur » logiciel
+/// (solution de secours lorsque la zone 0x8071 n'expose pas 0x0016/0x0004).
+pub fn render_wave_frame(
+    t_secs: f32,
+    period_ms: u16,
+    direction: u8,
+    brightness: u8,
+) -> [[u8; 3]; 8] {
+    let period = (period_ms.clamp(1000, 15_000) as f32) / 1000.0;
+    let phase = (t_secs / period).rem_euclid(1.0);
+    let mut out = [[0u8; 3]; 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pos = i as f32 / 8.0;
+        let hue = match direction {
+            6 => (pos + phase).rem_euclid(1.0),
+            3 => ((i as f32 - 3.5).abs() / 4.0 - phase).rem_euclid(1.0),
+            8 => ((i as f32 - 3.5).abs() / 4.0 + phase).rem_euclid(1.0),
+            0 => phase,
+            _ => (pos - phase).rem_euclid(1.0),
+        };
+        *slot = apply_brightness(hsv_to_rgb(hue, 1.0, 1.0), brightness);
+    }
+    out
+}
+
 /// Calcule une trame 8 LEDs réactive au niveau audio (VU-mètre stéréo symétrique).
 pub fn render_audio_frame(
     peak: f32,
@@ -181,32 +206,33 @@ mod imp {
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE, ReleaseDC,
         SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
     };
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-        RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_SET_VALUE, REG_DWORD,
+        REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL,
+        GetSystemMetrics, HWND_BROADCAST, SM_CXSCREEN, SM_CYSCREEN, SMTO_ABORTIFHUNG,
+        SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
     };
 
     const LIGHTING_SUBKEY: &str = "Software\\Microsoft\\Lighting";
+    const LIGHTING_DEVICES_SUBKEY: &str = "Software\\Microsoft\\Lighting\\Devices";
     const LIGHTING_VALUE: &str = "AmbientLightingEnabled";
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn windows_dynamic_lighting_enabled() -> Option<bool> {
+    fn read_lighting_dword(key: HKEY) -> Option<bool> {
         unsafe {
-            let subkey = wide(LIGHTING_SUBKEY);
             let value_name = wide(LIGHTING_VALUE);
-            let mut key: HKEY = null_mut();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key)
-                != ERROR_SUCCESS
-            {
-                return None;
-            }
             let mut data: u32 = 0;
             let mut size = size_of::<u32>() as u32;
             let mut kind: u32 = 0;
@@ -218,7 +244,6 @@ mod imp {
                 (&mut data as *mut u32).cast(),
                 &mut size,
             );
-            RegCloseKey(key);
             if status == ERROR_SUCCESS && kind == REG_DWORD {
                 Some(data != 0)
             } else {
@@ -227,10 +252,103 @@ mod imp {
         }
     }
 
+    fn write_lighting_dword(key: HKEY, enabled: bool) -> Result<(), u32> {
+        unsafe {
+            let value_name = wide(LIGHTING_VALUE);
+            let value: u32 = if enabled { 1 } else { 0 };
+            let status = RegSetValueExW(
+                key,
+                value_name.as_ptr(),
+                0,
+                REG_DWORD,
+                (&value as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            if status == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(status)
+            }
+        }
+    }
+
+    fn enum_lighting_device_subkeys() -> Vec<String> {
+        let mut names = Vec::new();
+        unsafe {
+            let subkey = wide(LIGHTING_DEVICES_SUBKEY);
+            let mut key: HKEY = null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_ENUMERATE_SUB_KEYS | KEY_READ,
+                &mut key,
+            ) != ERROR_SUCCESS
+            {
+                return names;
+            }
+            let mut idx = 0u32;
+            let mut buf = [0u16; 512];
+            loop {
+                let mut len = buf.len() as u32;
+                let status = RegEnumKeyExW(
+                    key,
+                    idx,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                );
+                if status != ERROR_SUCCESS {
+                    break;
+                }
+                names.push(String::from_utf16_lossy(&buf[..len as usize]));
+                idx += 1;
+            }
+            RegCloseKey(key);
+        }
+        names
+    }
+
+    pub fn windows_dynamic_lighting_enabled() -> Option<bool> {
+        unsafe {
+            let subkey = wide(LIGHTING_SUBKEY);
+            let mut key: HKEY = null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key)
+                != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let root_on = read_lighting_dword(key);
+            RegCloseKey(key);
+            if root_on == Some(true) {
+                return Some(true);
+            }
+            let mut any_device_on = false;
+            for child in enum_lighting_device_subkeys() {
+                let child_path = wide(&format!("{LIGHTING_DEVICES_SUBKEY}\\{child}"));
+                let mut child_key: HKEY = null_mut();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, child_path.as_ptr(), 0, KEY_READ, &mut child_key)
+                    == ERROR_SUCCESS
+                {
+                    if read_lighting_dword(child_key) == Some(true) {
+                        any_device_on = true;
+                    }
+                    RegCloseKey(child_key);
+                }
+                if any_device_on {
+                    return Some(true);
+                }
+            }
+            root_on
+        }
+    }
+
     pub fn set_windows_dynamic_lighting(enabled: bool) -> Result<(), String> {
         unsafe {
             let subkey = wide(LIGHTING_SUBKEY);
-            let value_name = wide(LIGHTING_VALUE);
             let mut key: HKEY = null_mut();
             let mut disposition: u32 = 0;
             let status = RegCreateKeyExW(
@@ -247,23 +365,82 @@ mod imp {
             if status != ERROR_SUCCESS {
                 return Err(format!("ouverture de la clé Lighting impossible (code {status})"));
             }
-            let value: u32 = if enabled { 1 } else { 0 };
-            let write_status = RegSetValueExW(
-                key,
-                value_name.as_ptr(),
-                0,
-                REG_DWORD,
-                (&value as *const u32).cast(),
-                size_of::<u32>() as u32,
-            );
+            let write_res = write_lighting_dword(key, enabled);
             RegCloseKey(key);
-            if write_status != ERROR_SUCCESS {
+            if let Err(code) = write_res {
                 return Err(format!(
-                    "écriture d'AmbientLightingEnabled impossible (code {write_status})"
+                    "écriture d'AmbientLightingEnabled impossible (code {code})"
                 ));
             }
+            for child in enum_lighting_device_subkeys() {
+                let child_path = wide(&format!("{LIGHTING_DEVICES_SUBKEY}\\{child}"));
+                let mut child_key: HKEY = null_mut();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    child_path.as_ptr(),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut child_key,
+                ) == ERROR_SUCCESS
+                {
+                    let _ = write_lighting_dword(child_key, enabled);
+                    RegCloseKey(child_key);
+                }
+            }
+            let mut result: usize = 0;
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                subkey.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                500,
+                &mut result,
+            );
             Ok(())
         }
+    }
+
+    /// Détecte les processus susceptibles de reprendre le contrôle RGB en arrière-plan.
+    pub fn detect_rgb_conflicts() -> Vec<String> {
+        let mut found = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == -1isize as _ {
+                return found;
+            }
+            let mut entry: PROCESSENTRY32W = zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                    let label = if name == "lghub_agent.exe" {
+                        Some("Logitech G HUB")
+                    } else if name == "logi_lamparray_service.amd64.exe"
+                        || name == "logi_lamparray_service.exe"
+                    {
+                        Some("Logitech LampArray")
+                    } else {
+                        None
+                    };
+                    if let Some(label) = label {
+                        if !found.iter().any(|existing: &String| existing == label) {
+                            found.push(label.to_string());
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        found
     }
 
     pub fn open_windows_lighting_settings() -> Result<(), String> {
@@ -445,6 +622,10 @@ mod imp {
         None
     }
 
+    pub fn detect_rgb_conflicts() -> Vec<String> {
+        Vec::new()
+    }
+
     #[derive(Default)]
     pub struct AudioMeter;
 
@@ -456,8 +637,8 @@ mod imp {
 }
 
 pub use imp::{
-    AudioMeter, open_windows_lighting_settings, sample_screen_8, set_windows_dynamic_lighting,
-    windows_dynamic_lighting_enabled,
+    AudioMeter, detect_rgb_conflicts, open_windows_lighting_settings, sample_screen_8,
+    set_windows_dynamic_lighting, windows_dynamic_lighting_enabled,
 };
 
 #[cfg(test)]
@@ -485,6 +666,23 @@ mod tests {
         assert_eq!(hsv_to_rgb(2.0 / 3.0, 1.0, 1.0), [0, 0, 255]);
         let blended = blend_leds([[0, 0, 0]; 8], [[200, 100, 50]; 8], 0.5);
         assert_eq!(blended[0], [100, 50, 25]);
+    }
+
+    #[test]
+    fn wave_frames_cover_all_directions() {
+        for dir in [0u8, 1, 3, 6, 8] {
+            let f0 = render_wave_frame(0.0, 4000, dir, 100);
+            let f1 = render_wave_frame(1.0, 4000, dir, 100);
+            assert_ne!(f0, f1, "direction {dir} should animate over time");
+            if dir == 0 {
+                assert!(f0.iter().all(|c| *c == f0[0]), "cycle should be uniform");
+            } else if dir == 3 || dir == 8 {
+                assert_eq!(f0[0], f0[7], "symmetric direction {dir}");
+                assert_eq!(f0[3], f0[4], "symmetric direction {dir}");
+            } else {
+                assert_ne!(f0[0], f0[4], "directional wave {dir} should vary across LEDs");
+            }
+        }
     }
 
     #[test]

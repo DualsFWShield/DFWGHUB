@@ -360,7 +360,17 @@ impl GHubApp {
             .child(self.view_title("Éclairage LIGHTSYNC", pal))
             .child(mode_tabs);
 
-        // ---------- Barre d'outils compacte : Paramètres Windows + matériel ----------
+        // ---------- Barre d'outils compacte : Paramètres Windows + conflits + matériel ----------
+        if !snap.simulated && self.rgb_conflicts_checked.elapsed() >= std::time::Duration::from_secs(5)
+        {
+            self.rgb_conflicts = rgb_live::detect_rgb_conflicts();
+            self.rgb_conflicts_checked = std::time::Instant::now();
+        }
+        let show_conflict = !snap.simulated && !self.rgb_conflicts.is_empty();
+        let conflict_tooltip = format!(
+            "{} actif(s) en arrière-plan : peut reprendre le contrôle de l'éclairage LIGHTSYNC. Fermez G HUB pour un pilotage exclusif.",
+            self.rgb_conflicts.join(", ")
+        );
         let win_on = self.rgb_win_lighting.unwrap_or(false);
         let hw_label = match &snap.rgb {
             Some(info) => {
@@ -414,6 +424,19 @@ impl GHubApp {
                     )
                     .when(win_on, |this| {
                         this.child(badge(cx, "Désactivez pour piloter LIGHTSYNC", Tone::Warning))
+                    })
+                    .when(show_conflict, |this| {
+                        this.child(
+                            div()
+                                .id("rgb-conflict-badge")
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(
+                                        conflict_tooltip.clone(),
+                                    )
+                                    .build(window, cx)
+                                })
+                                .child(badge(cx, "G HUB actif", Tone::Warning)),
+                        )
                     })
                     .child(div().w(px(1.)).h(px(18.)).bg(pal.border).mx(px(2.)))
                     .child(

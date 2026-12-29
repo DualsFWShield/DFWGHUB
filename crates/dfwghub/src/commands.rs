@@ -114,6 +114,12 @@ pub enum Commands {
         /// Zone d'éclairage (0 par défaut)
         #[arg(long, default_value_t = 0)]
         zone: u8,
+        /// Allume uniquement cette LED individuelle (0x8081, ex. 1..8) avec --color
+        #[arg(long, conflicts_with = "release")]
+        led: Option<u8>,
+        /// Sonde brute en lecture seule (0x8071 fn 5/7/8, 0x8100 fn 2)
+        #[arg(long, conflicts_with_all = ["color", "release", "led"])]
+        probe: bool,
         /// Rend la main au firmware (relâche le contrôle logiciel)
         #[arg(long, conflicts_with = "color")]
         release: bool,
@@ -307,7 +313,14 @@ fn dispatch(demo: bool, index: usize, command: Commands) -> Result<(), String> {
         }
         Commands::Onboard { profile, host, json } => cmd_onboard(demo, index, profile, host, json),
         Commands::Battery { json } => cmd_battery(demo, index, json),
-        Commands::Rgb { color, zone, release, json } => cmd_rgb(demo, index, color, zone, release, json),
+        Commands::Rgb {
+            color,
+            zone,
+            led,
+            probe,
+            release,
+            json,
+        } => cmd_rgb(demo, index, color, zone, led, probe, release, json),
         Commands::Buttons { json } => cmd_buttons(demo, index, json),
         Commands::Config { path, json } => cmd_config(path, json),
         Commands::Profile { cmd } => cmd_profile(demo, index, cmd),
@@ -685,10 +698,25 @@ fn cmd_rgb(
     index: usize,
     color: Option<String>,
     zone: u8,
+    led: Option<u8>,
+    probe: bool,
     release: bool,
     json: bool,
 ) -> Result<(), String> {
     let mut device = open_selected(demo, index)?;
+    if probe {
+        let diag = device.ops.rgb_diag().map_err(hid_err)?;
+        if json {
+            return print_json(&diag);
+        }
+        println!("Diagnostic RGB :");
+        println!("  0x8100 mode      : {:?}", diag.onboard_mode);
+        println!("  0x8071 fn 5 raw  : {:?}", diag.sw_control_raw);
+        println!("  0x8071 fn 7 raw  : {:?}", diag.timers_raw);
+        println!("  0x8071 fn 8 raw  : {:?}", diag.power_mode_raw);
+        print_rgb(diag.rgb_info.as_ref());
+        return Ok(());
+    }
     if release {
         let ok = device.ops.rgb_release().map_err(hid_err)?;
         if json {
@@ -701,6 +729,42 @@ fn cmd_rgb(
             } else {
                 "RGB_EFFECTS (0x8071) non pris en charge par ce périphérique."
             }
+        );
+        return Ok(());
+    }
+    if let Some(target_led) = led {
+        let text = color.unwrap_or_else(|| "FF0000".to_string());
+        let rgb = model::parse_rgb(&text)
+            .ok_or_else(|| format!("couleur invalide « {text} » (attendu RRGGBB, ex. 0066FF)"))?;
+        let ids = device
+            .ops
+            .rgb_diag()
+            .ok()
+            .and_then(|d| d.rgb_info)
+            .map(|r| r.led_ids)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| (1..=8).collect());
+        let prepared = device.ops.rgb_prepare_per_led().map_err(hid_err)?;
+        if !prepared {
+            return Err("préparation LED par LED (0x8081) non prise en charge".to_string());
+        }
+        let pairs: Vec<(u8, [u8; 3])> = ids
+            .iter()
+            .map(|&id| (id, if id == target_led { rgb } else { [0, 0, 0] }))
+            .collect();
+        let ok = device.ops.rgb_set_per_led_frame(&pairs, true).map_err(hid_err)?;
+        if json {
+            return print_json(&serde_json::json!({
+                "applied": ok,
+                "led": target_led,
+                "led_ids": ids,
+                "color": model::format_rgb(rgb),
+            }));
+        }
+        println!(
+            "LED {target_led} → {} ({} LEDs adressées).",
+            model::format_rgb(rgb),
+            pairs.len()
         );
         return Ok(());
     }

@@ -34,6 +34,10 @@ pub struct SimulatedDevice {
     buttons: Vec<SimButton>,
     sent_requests: u64,
     pub sw_control: bool,
+    pub sw_flags: u8,
+    pub idle_secs: u16,
+    pub sleep_secs: u16,
+    pub power_mode: u8,
     pub rgb_color: Option<[u8; 3]>,
     pub rgb_effect_id: Option<u16>,
     pub per_led_colors: BTreeMap<u8, [u8; 3]>,
@@ -88,6 +92,10 @@ impl SimulatedDevice {
             buttons,
             sent_requests: 0,
             sw_control: false,
+            sw_flags: 0,
+            idle_secs: 60,
+            sleep_secs: 300,
+            power_mode: 1,
             rgb_color: Some([0x00, 0x66, 0xFF]),
             rgb_effect_id: Some(0x0001),
             per_led_colors: BTreeMap::new(),
@@ -439,6 +447,10 @@ impl SimulatedDevice {
             1 => {
                 let mode = params.first().copied().unwrap_or(0x02);
                 self.onboard_mode = mode == 0x01;
+                if self.onboard_mode {
+                    self.sw_control = false;
+                    self.sw_flags = 0;
+                }
                 self.push_reply(request, 9, function, &[if self.onboard_mode { 0x01 } else { 0x02 }]);
             }
             // Mode courant : 0x01 = embarqué, 0x02 = hôte (comportement réel).
@@ -536,14 +548,50 @@ impl SimulatedDevice {
                 self.push_reply(request, 10, function, &[zone]);
             }
             5 => {
-                // SetSWControl: [0x01, mode, flags]; mode 0 releases control.
-                if params.first().copied().unwrap_or(0) != 0x01 {
-                    self.push_error(request, 10, function, 0x02);
-                    return;
+                // GetSWControl / SetSWControl:
+                //   [0x00] -> [0x00, mode(0|3), flags]
+                //   [0x01, mode, flags] -> [0x01, mode, flags]
+                match params.first().copied().unwrap_or(0x00) {
+                    0x00 => {
+                        let mode = if self.sw_control { 3 } else { 0 };
+                        self.push_reply(request, 10, function, &[0x00, mode, self.sw_flags]);
+                    }
+                    0x01 => {
+                        let mode = params.get(1).copied().unwrap_or(0);
+                        self.sw_control = mode != 0;
+                        self.sw_flags = if self.sw_control { 0x03 } else { 0x00 };
+                        self.push_reply(request, 10, function, &[0x01, mode, self.sw_flags]);
+                    }
+                    _ => self.push_error(request, 10, function, 0x02),
                 }
-                let mode = params.get(1).copied().unwrap_or(0);
-                self.sw_control = mode != 0;
-                self.push_reply(request, 10, function, &[if self.sw_control { 0x01 } else { 0x00 }]);
+            }
+            7 => {
+                // GetTimers: [0x00] -> [0, 0, 0, idle_hi, idle_lo, sleep_hi, sleep_lo]
+                if params.first().copied().unwrap_or(0x00) == 0x00 {
+                    let idle = self.idle_secs.to_be_bytes();
+                    let sleep = self.sleep_secs.to_be_bytes();
+                    self.push_reply(
+                        request,
+                        10,
+                        function,
+                        &[0x00, 0x00, 0x00, idle[0], idle[1], sleep[0], sleep[1]],
+                    );
+                } else {
+                    self.push_error(request, 10, function, 0x02);
+                }
+            }
+            8 => {
+                // PowerMode: [0x00] read, [0x01, mode, 0x00] write (1=active, 3=sleeping)
+                match params.first().copied().unwrap_or(0x00) {
+                    0x00 => {
+                        self.push_reply(request, 10, function, &[0x00, self.power_mode, 0x00]);
+                    }
+                    0x01 => {
+                        self.power_mode = params.get(1).copied().unwrap_or(1);
+                        self.push_reply(request, 10, function, &[0x01, self.power_mode, 0x00]);
+                    }
+                    _ => self.push_error(request, 10, function, 0x02),
+                }
             }
             _ => self.push_error(request, 10, function, 0x09),
         }
@@ -800,6 +848,24 @@ mod tests {
         for (id, color) in leds {
             assert_eq!(device.client.transport().per_led_colors.get(&id), Some(&color));
         }
+    }
+
+    #[test]
+    fn simulated_rgb_claim_switches_onboard_and_wakes_sleep() {
+        let mut device = simulated_device();
+        assert!(device.set_onboard_mode(Some(1)).unwrap().unwrap().onboard_mode);
+        assert_eq!(device.rgb_sw_control().unwrap(), Some((0, 0)));
+        device.client.transport_mut().power_mode = 3;
+        assert_eq!(device.rgb_timers().unwrap(), Some((60, 300)));
+        assert_eq!(device.rgb_power_mode().unwrap(), Some(3));
+
+        assert!(device.rgb_claim().unwrap());
+        assert_eq!(device.onboard_mode_code().unwrap(), Some(0x02));
+        assert_eq!(device.rgb_sw_control().unwrap(), Some((3, 3)));
+        assert_eq!(device.rgb_power_mode().unwrap(), Some(1));
+
+        assert!(device.set_onboard_mode(Some(1)).unwrap().unwrap().onboard_mode);
+        assert_eq!(device.rgb_sw_control().unwrap(), Some((0, 0)));
     }
 
     #[test]

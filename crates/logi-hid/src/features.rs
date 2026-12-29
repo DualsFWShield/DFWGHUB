@@ -143,6 +143,15 @@ pub enum RgbZoneEffect {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RgbDiagInfo {
+    pub onboard_mode: Option<u8>,
+    pub sw_control_raw: Option<Vec<u8>>,
+    pub timers_raw: Option<Vec<u8>>,
+    pub power_mode_raw: Option<Vec<u8>>,
+    pub rgb_info: Option<RgbInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RgbInfo {
     pub zone_count: u8,
     pub readable: bool,
@@ -212,6 +221,7 @@ pub fn feature_name(id: u16) -> String {
         feature_id::PER_KEY_LIGHTING => "Per-key lighting".into(),
         feature_id::PER_KEY_LIGHTING_V2 => "Per-key lighting V2".into(),
         feature_id::ONBOARD_PROFILES => "Onboard profiles".into(),
+        feature_id::PROFILE_MANAGEMENT => "Profile management".into(),
         feature_id::MOUSE_BUTTON_SPY => "Mouse button spy".into(),
         other => format!("Feature {other:04X}"),
     }
@@ -1017,6 +1027,114 @@ impl<T: Transport> Device<T> {
         ]
     }
 
+    /// Lit l'état de contrôle logiciel RGB (`0x8071 fn 5 [0x00]`).
+    /// Renvoie `(mode, flags)` où `mode == 3` signifie contrôle logiciel actif.
+    pub fn rgb_sw_control(&mut self) -> Result<Option<(u8, u8)>> {
+        let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
+            return Ok(None);
+        };
+        let reply = self.request_with_busy_retry(info.index, 5, &[0x00])?;
+        Ok(Some((
+            reply.byte(1).unwrap_or(0),
+            reply.byte(2).unwrap_or(0),
+        )))
+    }
+
+    /// Lit les délais firmware d'inactivité et de veille RGB (`0x8071 fn 7 [0x00]`).
+    /// Renvoie `(idle_secs, sleep_secs)`.
+    pub fn rgb_timers(&mut self) -> Result<Option<(u16, u16)>> {
+        let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
+            return Ok(None);
+        };
+        let reply = self.request_with_busy_retry(info.index, 7, &[0x00])?;
+        if reply.data.len() < 7 {
+            return Ok(None);
+        }
+        let idle = be_u16(&reply.data, 3).unwrap_or(0);
+        let sleep = be_u16(&reply.data, 5).unwrap_or(0);
+        Ok(Some((idle, sleep)))
+    }
+
+    /// Lit le mode d'alimentation RGB (`0x8071 fn 8 [0x00]`).
+    /// Renvoie `Some(1)` (actif) ou `Some(3)` (en veille), ou `None` si indisponible.
+    pub fn rgb_power_mode(&mut self) -> Result<Option<u8>> {
+        let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
+            return Ok(None);
+        };
+        match self.request_with_busy_retry(info.index, 8, &[0x00]) {
+            Ok(reply) => Ok(reply.byte(1)),
+            Err(Error::DeviceError { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Réveille le sous-système RGB si le firmware est en veille (`0x8071 fn 8 [0x01, 0x01, 0x00]`).
+    pub fn rgb_wake(&mut self) -> Result<bool> {
+        let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
+            return Ok(false);
+        };
+        match self.request_with_busy_retry(info.index, 8, &[0x01, 0x01, 0x00]) {
+            Ok(_) => Ok(true),
+            Err(Error::DeviceError { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Requête de diagnostic brute sur l'état RGB (`0x8071 fn 5/7/8`, `0x8100 fn 2`, `rgb_info`).
+    pub fn rgb_diag(&mut self) -> Result<RgbDiagInfo> {
+        let onboard_mode = self.onboard_mode_code().ok().flatten();
+        let (sw_control_raw, timers_raw, power_mode_raw) =
+            if let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? {
+                let sw = self
+                    .request_with_busy_retry(info.index, 5, &[0x00])
+                    .ok()
+                    .map(|r| r.data);
+                let timers = self
+                    .request_with_busy_retry(info.index, 7, &[0x00])
+                    .ok()
+                    .map(|r| r.data);
+                let power = self
+                    .request_with_busy_retry(info.index, 8, &[0x00])
+                    .ok()
+                    .map(|r| r.data);
+                (sw, timers, power)
+            } else {
+                (None, None, None)
+            };
+        let rgb_info = self.rgb_info().ok().flatten();
+        Ok(RgbDiagInfo {
+            onboard_mode,
+            sw_control_raw,
+            timers_raw,
+            power_mode_raw,
+            rgb_info,
+        })
+    }
+
+    /// Prend le contrôle logiciel RGB en suivant la séquence Solaar :
+    /// désactive la gestion embarquée (`0x8101 fn 6 [0x05]` ou `0x8100 fn 1 [0x02]`),
+    /// réveille l'éclairage uniquement s'il était en veille (`0x8071 fn 8`),
+    /// puis réclame `0x8071 fn 5 [0x01, 0x03, 0x04]`.
+    pub fn rgb_claim(&mut self) -> Result<bool> {
+        let Some(info) = self.client.feature(feature_id::RGB_EFFECTS)? else {
+            return Ok(false);
+        };
+        if let Some(pm) = self.client.feature(feature_id::PROFILE_MANAGEMENT)? {
+            self.request_with_busy_retry(pm.index, 6, &[0x05])?;
+        } else if let Some(onb) = self.client.feature(feature_id::ONBOARD_PROFILES)? {
+            if self.onboard_mode_code()? == Some(0x01) {
+                self.request_with_busy_retry(onb.index, 1, &[0x02])?;
+            }
+        }
+        let was_sleeping = matches!(self.rgb_power_mode().ok().flatten(), Some(mode) if mode != 1);
+        if was_sleeping {
+            let _ = self.rgb_wake();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        self.request_with_busy_retry(info.index, 5, &[0x01, 0x03, 0x04])?;
+        Ok(true)
+    }
+
     /// Applique un effet RGB complet (0x8071) sur une zone selon les formats de
     /// paramètres documentés par Solaar. Renvoie `Ok(false)` si la fonction ou
     /// l'effet demandé n'est pas exposé par la zone.
@@ -1040,6 +1158,7 @@ impl<T: Transport> Device<T> {
                 params[0] = scaled[0];
                 params[1] = scaled[1];
                 params[2] = scaled[2];
+                params[3] = 0x02;
                 find_id(0x0001)
             }
             RgbZoneEffect::Cycle { period_ms, brightness } => {
@@ -1122,7 +1241,7 @@ impl<T: Transport> Device<T> {
             return Ok(false);
         };
 
-        self.request_with_busy_retry(info.index, 5, &[0x01, 0x03, 0x04])?;
+        self.rgb_claim()?;
         let mut payload = [0u8; 13];
         payload[0] = zone;
         payload[1] = effect_idx;
@@ -1155,7 +1274,7 @@ impl<T: Transport> Device<T> {
             .ok()
             .and_then(|r| r.byte(4))
             .unwrap_or(0);
-        self.request_with_busy_retry(info.index, 5, &[0x01, 0x03, 0x04])?;
+        self.rgb_claim()?;
         let payload = [0xFF, count, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
         match self.request_with_busy_retry(info.index, 1, &payload) {
             Ok(_) | Err(Error::DeviceError { .. }) => Ok(true),
