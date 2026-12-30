@@ -24,6 +24,18 @@ const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const RGB_LIVE_INTERVAL: Duration = Duration::from_millis(50);
 /// Cadence de surveillance RGB (détecte veille firmware 60s, retour embarqué ou chute SW).
 const RGB_WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
+/// Cadence de surveillance du remap universel (détecte perte du mode hôte, mappage 0x8110 ou veille).
+#[cfg(not(test))]
+const REMAP_WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const REMAP_WATCHDOG_INTERVAL: Duration = Duration::from_millis(120);
+/// Délai entre tentatives tant que la souris ne répond pas (veille profonde).
+#[cfg(not(test))]
+const REMAP_SLEEP_BACKOFF: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const REMAP_SLEEP_BACKOFF: Duration = Duration::from_millis(200);
+/// Temporisation minimale entre deux re-découvertes USB automatiques après erreur HID.
+const REMAP_RESCAN_COOLDOWN: Duration = Duration::from_secs(12);
 /// Ordre physique des LEDs 0x8081 sur la barre lumineuse en Y de la G502 X PLUS
 /// (de gauche à droite, puis branche supérieure droite et pointe inférieure droite).
 /// Vérifié par caméra sur matériel réel (centroïdes RGB).
@@ -272,6 +284,9 @@ pub enum Command {
     /// Test : relit le mappage et le mode du périphérique piloté.
     #[cfg(test)]
     TestProbe,
+    /// Test : simule une veille / réinitialisation firmware du périphérique.
+    #[cfg(test)]
+    TestSimulateSleepReset { reset_onboard_mode: bool },
 }
 
 #[derive(Clone)]
@@ -346,6 +361,10 @@ pub fn spawn(demo: bool, mut config: Config) -> EngineHandle {
                 shared: worker_shared,
                 routing: worker_routing,
                 remap: None,
+                remap_retry_failures: 0,
+                remap_last_error: None,
+                last_auto_rescan: None,
+                remap_transport_error: false,
                 rgb_live: None,
                 rgb_claimed: HashSet::new(),
                 rgb_active: HashMap::new(),
@@ -389,6 +408,14 @@ struct Worker {
     routing: Arc<RwLock<RoutingState>>,
     /// Session de remap universel en cours (mode hôte + espion 0x8110).
     remap: Option<RemapSession>,
+    /// Nombre d'échecs consécutifs de réarmement du remap (veille / erreur HID).
+    remap_retry_failures: u8,
+    /// Dernière erreur de réarmement journalisée (évite le spam pendant la veille).
+    remap_last_error: Option<String>,
+    /// Horodatage de la dernière re-découverte USB automatique.
+    last_auto_rescan: Option<Instant>,
+    /// Vrai si la dernière erreur du remap vient du transport HID (handle mort).
+    remap_transport_error: bool,
     /// Boucle d'animation RGB logicielle active (animations / écran / audio).
     rgb_live: Option<ActiveRgbLive>,
     /// Périphériques dont le contrôle logiciel RGB est actuellement réclamé.
@@ -520,6 +547,10 @@ struct RemapSession {
     toggled_macros: HashMap<String, Arc<AtomicBool>>,
     /// DPI à restaurer quand le maintenir DPI Shift est relâché.
     shift_saved_dpi: Option<u16>,
+    /// Vrai quand le périphérique n'a pas répondu (veille / déconnexion).
+    was_unreachable: bool,
+    /// Vrai quand le mode hôte, le mappage 0x8110 ou l'espion doivent être réarmés.
+    needs_rearm: bool,
 }
 
 impl Worker {
@@ -562,6 +593,7 @@ impl Worker {
         self.rescan();
         let mut next_battery_poll = Instant::now() + BATTERY_POLL_INTERVAL;
         let mut next_rgb_tick = Instant::now() + RGB_LIVE_INTERVAL;
+        let mut next_remap_watchdog = Instant::now() + REMAP_WATCHDOG_INTERVAL;
         let mut next_rgb_watchdog = Instant::now() + RGB_WATCHDOG_INTERVAL;
         let mut next_mic_poll = Instant::now() + MIC_POLL_INTERVAL;
         let mut next_pomo_tick = Instant::now() + Duration::from_secs(1);
@@ -585,6 +617,21 @@ impl Worker {
                 .is_some_and(|s| !s.pending_gestures.is_empty())
             {
                 self.tick_gestures();
+            }
+            if self.config.routing_enabled
+                && !self.fg_blocks_injection
+                && (now >= next_remap_watchdog
+                    || self.remap.as_ref().is_some_and(|s| s.needs_rearm))
+            {
+                self.check_remap_watchdog();
+                let backoff = self.remap_retry_failures > 0
+                    || self.remap.as_ref().is_some_and(|s| s.was_unreachable);
+                next_remap_watchdog = Instant::now()
+                    + if backoff {
+                        REMAP_SLEEP_BACKOFF
+                    } else {
+                        REMAP_WATCHDOG_INTERVAL
+                    };
             }
             if !self.rgb_signals.is_empty() && now >= next_rgb_tick {
                 next_rgb_tick = now + RGB_LIVE_INTERVAL;
@@ -1059,6 +1106,12 @@ impl Worker {
             }
             #[cfg(test)]
             Command::TestProbe => self.capture_test_probe(),
+            #[cfg(test)]
+            Command::TestSimulateSleepReset { reset_onboard_mode } => {
+                if let Some(dev) = self.devices.first_mut() {
+                    dev.ops.simulate_sleep_reset(reset_onboard_mode);
+                }
+            }
             Command::SetDpi { device, dpi } => {
                 self.manual_dpi_stage.remove(&device);
                 self.op_set_dpi(device, dpi);
@@ -1500,6 +1553,10 @@ impl Worker {
     }
 
     fn activate_remap(&mut self, device: usize, spy_index: u8) {
+        self.activate_remap_inner(device, spy_index, false);
+    }
+
+    fn activate_remap_inner(&mut self, device: usize, spy_index: u8, quiet: bool) {
         let (mapping, filter_mask) = self.current_plan();
         let Some(dev) = self.devices.get_mut(device) else {
             return;
@@ -1511,35 +1568,47 @@ impl Worker {
             _ => RestoreMode::Host,
         };
         // 1. Mappage personnalisé d'abord (il ne devient effectif qu'en mode hôte).
+        let mut is_hid_error = false;
         let setup = (|| -> Result<(), String> {
-            dev.ops
-                .spy_set_mapping(&mapping)
-                .map_err(|err| format!("écriture du mappage 0x8110 : {err}"))?;
-            dev.ops
-                .set_host_mode()
-                .map_err(|err| format!("passage en mode hôte : {err}"))?;
+            dev.ops.spy_set_mapping(&mapping).map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("écriture du mappage 0x8110 : {err}")
+            })?;
+            dev.ops.set_host_mode().map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("passage en mode hôte : {err}")
+            })?;
             // Purge les notifications antérieures au démarrage de l'espion.
-            let _ = dev.ops.spy_poll(spy_index, 0);
+            dev.ops.clear_spy_notifications();
+            for _ in 0..32 {
+                match dev.ops.spy_poll(spy_index, 0) {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
             match dev.ops.spy_start() {
                 Ok(true) => {}
                 Ok(false) => return Err("espion 0x8110 absent".to_string()),
-                Err(err) => return Err(format!("démarrage de l'espion : {err}")),
+                Err(err) => {
+                    is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                    return Err(format!("démarrage de l'espion : {err}"));
+                }
             }
             // Relecture de contrôle : mappage personnalisé et mode hôte actifs.
-            let readback = dev
-                .ops
-                .spy_mapping()
-                .map_err(|err| format!("relecture du mappage 0x8110 : {err}"))?;
+            let readback = dev.ops.spy_mapping().map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("relecture du mappage 0x8110 : {err}")
+            })?;
             if readback.len() >= 11 && readback[..11] != mapping[..] {
                 return Err(format!(
                     "mappage relu inattendu : {:02X?}",
                     &readback[..11]
                 ));
             }
-            let mode = dev
-                .ops
-                .onboard_mode_code()
-                .map_err(|err| format!("lecture du mode 0x8100 : {err}"))?;
+            let mode = dev.ops.onboard_mode_code().map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("lecture du mode 0x8100 : {err}")
+            })?;
             if mode != Some(0x02) {
                 return Err(format!(
                     "la souris n'a pas basculé en mode hôte (mode 0x{:02X})",
@@ -1552,12 +1621,19 @@ impl Worker {
             // Échec : on remet le mappage usine et le mode d'origine.
             let mut errors = restore_device(dev, &restore);
             errors.insert(0, message.clone());
-            self.log(
-                LogLevel::Error,
-                format!("Remap universel impossible : {message}. Les boutons restent au firmware."),
-            );
-            for err in errors.into_iter().skip(1) {
-                self.log(LogLevel::Warn, format!("Restauration après échec : {err}"));
+            self.remap_retry_failures = self.remap_retry_failures.saturating_add(1);
+            self.remap_transport_error = is_hid_error;
+            if !quiet || self.remap_last_error.as_deref() != Some(message.as_str()) {
+                self.log(
+                    LogLevel::Error,
+                    format!("Remap universel impossible : {message}. Les boutons restent au firmware (nouvelle tentative automatique)."),
+                );
+                if !quiet {
+                    for err in errors.into_iter().skip(1) {
+                        self.log(LogLevel::Warn, format!("Restauration après échec : {err}"));
+                    }
+                }
+                self.remap_last_error = Some(message.clone());
             }
             let mut shared = self.shared.lock().unwrap();
             shared.remap_active = false;
@@ -1565,6 +1641,9 @@ impl Worker {
             shared.remap_error = Some(message);
             return;
         }
+        self.remap_retry_failures = 0;
+        self.remap_last_error = None;
+        self.remap_transport_error = false;
         self.shared.lock().unwrap().remap_error = None;
         self.remap = Some(RemapSession {
             device,
@@ -1578,6 +1657,8 @@ impl Worker {
             pending_gestures: HashMap::new(),
             toggled_macros: HashMap::new(),
             shift_saved_dpi: None,
+            was_unreachable: false,
+            needs_rearm: false,
         });
         self.log(
             LogLevel::Ok,
@@ -1588,6 +1669,215 @@ impl Worker {
         }
         self.user_forced_onboard.remove(&device);
         self.ensure_report_rate(device, true);
+    }
+
+    /// Réarme le remap universel en place après une veille, une perte de mode
+    /// hôte ou une réinitialisation du mappage 0x8110.
+    fn rearm_remap(&mut self, reason: &str) -> bool {
+        let Some((device, spy_index)) = self.remap.as_ref().map(|s| (s.device, s.spy_index)) else {
+            return false;
+        };
+        self.release_all_held();
+        let (mapping, filter_mask) = self.current_plan();
+        let mut is_hid_error = false;
+        let result = (|| -> Result<(), String> {
+            let Some(dev) = self.devices.get_mut(device) else {
+                return Err("périphérique disparu".to_string());
+            };
+            dev.ops.spy_set_mapping(&mapping).map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("écriture du mappage 0x8110 : {err}")
+            })?;
+            dev.ops.set_host_mode().map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("passage en mode hôte : {err}")
+            })?;
+            dev.ops.clear_spy_notifications();
+            for _ in 0..32 {
+                match dev.ops.spy_poll(spy_index, 0) {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            match dev.ops.spy_start() {
+                Ok(true) => {}
+                Ok(false) => return Err("espion 0x8110 absent".to_string()),
+                Err(err) => {
+                    is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                    return Err(format!("démarrage de l'espion : {err}"));
+                }
+            }
+            let readback = dev.ops.spy_mapping().map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("relecture du mappage 0x8110 : {err}")
+            })?;
+            if readback.len() >= 11 && readback[..11] != mapping[..] {
+                return Err(format!(
+                    "mappage relu inattendu : {:02X?}",
+                    &readback[..11]
+                ));
+            }
+            let mode = dev.ops.onboard_mode_code().map_err(|err| {
+                is_hid_error = matches!(err, logi_hid::Error::Hid(_));
+                format!("lecture du mode 0x8100 : {err}")
+            })?;
+            if mode != Some(0x02) {
+                return Err(format!(
+                    "la souris n'a pas basculé en mode hôte (mode 0x{:02X})",
+                    mode.unwrap_or(0)
+                ));
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                if let Some(session) = self.remap.as_mut() {
+                    session.mapping = mapping;
+                    session.filter_mask = filter_mask;
+                    session.prev_mask = 0;
+                    session.was_unreachable = false;
+                    session.needs_rearm = false;
+                }
+                self.remap_retry_failures = 0;
+                self.remap_last_error = None;
+                self.remap_transport_error = false;
+                self.shared.lock().unwrap().remap_error = None;
+                self.log(
+                    LogLevel::Ok,
+                    format!("Remap universel réarmé automatiquement ({reason})."),
+                );
+                self.ensure_report_rate(device, true);
+                if self.rgb_active.contains_key(&device) {
+                    self.reapply_active_rgb(device);
+                }
+                true
+            }
+            Err(message) => {
+                if let Some(session) = self.remap.as_mut() {
+                    session.was_unreachable = true;
+                    session.needs_rearm = true;
+                }
+                self.remap_retry_failures = self.remap_retry_failures.saturating_add(1);
+                if is_hid_error {
+                    self.remap_transport_error = true;
+                }
+                if self.remap_last_error.as_deref() != Some(message.as_str()) {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("Réarmement du remap différé ({reason}) : {message}"),
+                    );
+                    self.remap_last_error = Some(message);
+                }
+                false
+            }
+        }
+    }
+
+    /// Surveillance périodique du remap universel : détecte la veille/reconnexion
+    /// sans fil, le retour firmware en mode embarqué ou la réinitialisation du
+    /// mappage 0x8110, et réarme automatiquement sans intervention manuelle.
+    fn check_remap_watchdog(&mut self) {
+        if !self.config.routing_enabled || self.fg_blocks_injection {
+            return;
+        }
+        let now = Instant::now();
+        let can_rescan = !self.demo
+            && self
+                .last_auto_rescan
+                .is_none_or(|prev| now.duration_since(prev) >= REMAP_RESCAN_COOLDOWN);
+        if self.remap.is_none() {
+            if can_rescan
+                && (self.devices.is_empty()
+                    || (self.remap_transport_error && self.remap_retry_failures >= 2))
+            {
+                self.last_auto_rescan = Some(now);
+                self.log(
+                    LogLevel::Info,
+                    "Reprise du remap universel : nouvelle recherche des périphériques HID++…",
+                );
+                self.rescan();
+                return;
+            }
+            let candidate = self.devices.iter_mut().enumerate().find_map(|(idx, dev)| {
+                match dev.ops.spy_index() {
+                    Ok(Some(spy_index)) => Some((idx, spy_index)),
+                    _ => None,
+                }
+            });
+            if let Some((device, spy_index)) = candidate {
+                self.activate_remap_inner(device, spy_index, true);
+                self.publish_remap();
+            }
+            return;
+        }
+        let Some((device, expected_mapping, was_unreachable, needs_rearm)) = self
+            .remap
+            .as_ref()
+            .map(|s| (s.device, s.mapping, s.was_unreachable, s.needs_rearm))
+        else {
+            return;
+        };
+        if self.devices.get(device).is_none() {
+            self.deactivate_remap("périphérique disparu", false);
+            return;
+        }
+        let mode_res = self.devices[device].ops.onboard_mode_code();
+        match mode_res {
+            Err(err) => {
+                self.release_all_held();
+                if let Some(session) = self.remap.as_mut() {
+                    session.was_unreachable = true;
+                    session.needs_rearm = true;
+                }
+                self.remap_retry_failures = self.remap_retry_failures.saturating_add(1);
+                let is_hid = matches!(err, logi_hid::Error::Hid(_));
+                if is_hid {
+                    self.remap_transport_error = true;
+                }
+                let msg = err.to_string();
+                if self.remap_last_error.as_deref() != Some(msg.as_str()) {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("Remap universel : périphérique momentanément injoignable ({msg}). Réarmement automatique au réveil."),
+                    );
+                    self.remap_last_error = Some(msg);
+                }
+                if is_hid && self.remap_transport_error && self.remap_retry_failures >= 2 && can_rescan {
+                    self.last_auto_rescan = Some(now);
+                    self.rescan();
+                }
+            }
+            Ok(mode) => {
+                if was_unreachable || needs_rearm {
+                    let reason = if was_unreachable {
+                        "réveil du périphérique"
+                    } else {
+                        "reprise matérielle"
+                    };
+                    self.rearm_remap(reason);
+                } else if mode != Some(0x02) {
+                    self.rearm_remap("perte du mode hôte");
+                } else {
+                    match self.devices[device].ops.spy_mapping() {
+                        Err(err) => {
+                            if let Some(session) = self.remap.as_mut() {
+                                session.was_unreachable = true;
+                                session.needs_rearm = true;
+                            }
+                            self.remap_retry_failures = self.remap_retry_failures.saturating_add(1);
+                            if matches!(err, logi_hid::Error::Hid(_)) {
+                                self.remap_transport_error = true;
+                            }
+                        }
+                        Ok(actual) => {
+                            if actual.len() >= 11 && actual[..11] != expected_mapping[..] {
+                                self.rearm_remap("mappage 0x8110 réinitialisé");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Met à jour le mappage 0x8110 et le masque de l'espion quand les
@@ -1638,13 +1928,17 @@ impl Worker {
                 );
             }
             Err(message) => {
-                // Mappage non confirmé : on rend la souris au firmware plutôt
-                // que de laisser un état incohérent.
-                self.log(
-                    LogLevel::Warn,
-                    format!("Mise à jour du plan de boutons impossible : {message}. Boutons rendus au firmware."),
-                );
-                self.deactivate_remap("échec de mise à jour du mappage", true);
+                // Tente un réarmement complet avant de marquer la session en reprise.
+                if !self.rearm_remap("échec de mise à jour du plan") {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("Mise à jour du plan de boutons impossible : {message}. Réarmement automatique programmé."),
+                    );
+                    if let Some(session) = self.remap.as_mut() {
+                        session.was_unreachable = true;
+                        session.needs_rearm = true;
+                    }
+                }
             }
         }
     }
@@ -1696,8 +1990,10 @@ impl Worker {
             Err(err) => {
                 self.log(
                     LogLevel::Warn,
-                    format!("Espion de boutons interrompu : {err}"),
+                    format!("Espion de boutons interrompu : {err}. Reprise automatique programmée."),
                 );
+                self.remap_transport_error = matches!(err, logi_hid::Error::Hid(_));
+                self.remap_retry_failures = self.remap_retry_failures.saturating_add(1);
                 self.deactivate_remap("erreur de l'espion", false);
             }
         }
@@ -2953,6 +3249,13 @@ impl Worker {
             let sw_dropped = matches!(dev.ops.rgb_sw_control(), Ok(Some((mode, _))) if mode != 3);
             let sleeping = matches!(dev.ops.rgb_power_mode(), Ok(Some(mode)) if mode != 1);
             if onboard_hijacked || sw_dropped || sleeping {
+                if (onboard_hijacked || sleeping)
+                    && self.remap.as_ref().is_some_and(|s| s.device == device)
+                {
+                    if let Some(session) = self.remap.as_mut() {
+                        session.needs_rearm = true;
+                    }
+                }
                 self.reapply_active_rgb(device);
             } else if setting.mode == RgbMode::Freestyle {
                 let scaled = setting
@@ -3042,6 +3345,11 @@ impl Worker {
                 let sleeping = matches!(dev.ops.rgb_power_mode(), Ok(Some(mode)) if mode != 1);
                 if onboard_hijacked || sleeping {
                     need_reprepare = true;
+                    if self.remap.as_ref().is_some_and(|s| s.device == live.device) {
+                        if let Some(session) = self.remap.as_mut() {
+                            session.needs_rearm = true;
+                        }
+                    }
                 }
             }
         }
@@ -4029,6 +4337,78 @@ mod tests {
             handle.snapshot_shared().snapshots[0].rgb.as_ref().and_then(|r| r.last_color),
             Some([0, 229, 255])
         );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn remap_watchdog_rearms_after_sleep_reset() {
+        let mut config = Config::default();
+        config.routing_enabled = true;
+        config.profiles[0].buttons.insert(
+            0x0056,
+            Binding::Key {
+                key: "F13".into(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+            },
+        );
+        let handle = ready_engine(true, config);
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
+
+        // Simule une veille profonde : mode embarqué (0x01), mappage usine, espion stoppé.
+        handle.send(Command::TestSimulateSleepReset {
+            reset_onboard_mode: true,
+        });
+        assert!(wait_until(&handle, Duration::from_secs(3), |s| {
+            s.logs
+                .iter()
+                .any(|entry| entry.message.contains("réarmé automatiquement"))
+        }));
+
+        handle.send(Command::TestProbe);
+        assert!(wait_until(&handle, Duration::from_secs(3), |s| {
+            s.test_probe
+                .as_ref()
+                .is_some_and(|p| p.mode == Some(0x02) && p.mapping.get(5) == Some(&0))
+        }));
+        handle.shutdown();
+    }
+
+    #[test]
+    fn remap_watchdog_rearms_when_mapping_reset_in_host_mode() {
+        let mut config = Config::default();
+        config.routing_enabled = true;
+        config.profiles[0].buttons.insert(
+            0x0056,
+            Binding::Key {
+                key: "F14".into(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+            },
+        );
+        let handle = ready_engine(true, config);
+        assert!(wait_until(&handle, Duration::from_secs(5), |s| s.remap_active));
+
+        // Mode hôte conservé (ex. masqué par rgb_claim), mais mappage 0x8110 réinitialisé.
+        handle.send(Command::TestSimulateSleepReset {
+            reset_onboard_mode: false,
+        });
+        assert!(wait_until(&handle, Duration::from_secs(3), |s| {
+            s.logs
+                .iter()
+                .any(|entry| entry.message.contains("mappage 0x8110 réinitialisé"))
+        }));
+
+        handle.send(Command::TestProbe);
+        assert!(wait_until(&handle, Duration::from_secs(3), |s| {
+            s.test_probe
+                .as_ref()
+                .is_some_and(|p| p.mode == Some(0x02) && p.mapping.get(5) == Some(&0))
+        }));
         handle.shutdown();
     }
 }

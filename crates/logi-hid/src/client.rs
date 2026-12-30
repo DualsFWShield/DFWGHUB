@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -9,6 +9,7 @@ use crate::transport::Transport;
 /// vers une souris sans fil : le délai par défaut garde une marge confortable.
 pub const DEFAULT_TIMEOUT_MS: u64 = 1500;
 const MAX_ATTEMPTS: u8 = 3;
+const MAX_PENDING_NOTIFICATIONS: usize = 64;
 
 pub struct Client<T: Transport> {
     transport: T,
@@ -17,6 +18,7 @@ pub struct Client<T: Transport> {
     timeout_ms: u64,
     max_attempts: u8,
     feature_cache: HashMap<u16, Option<FeatureInfo>>,
+    pending_notifications: VecDeque<Vec<u8>>,
     pub label: String,
 }
 
@@ -29,8 +31,24 @@ impl<T: Transport> Client<T> {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_attempts: MAX_ATTEMPTS,
             feature_cache: HashMap::new(),
+            pending_notifications: VecDeque::new(),
             label: String::new(),
         }
+    }
+
+    pub fn push_notification(&mut self, report: Vec<u8>) {
+        if self.pending_notifications.len() >= MAX_PENDING_NOTIFICATIONS {
+            self.pending_notifications.pop_front();
+        }
+        self.pending_notifications.push_back(report);
+    }
+
+    pub fn pop_notification(&mut self) -> Option<Vec<u8>> {
+        self.pending_notifications.pop_front()
+    }
+
+    pub fn clear_notifications(&mut self) {
+        self.pending_notifications.clear();
     }
 
     pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
@@ -94,7 +112,10 @@ impl<T: Transport> Client<T> {
                             code,
                         });
                     }
-                    ParsedReport::Unrelated => continue,
+                    ParsedReport::Unrelated => {
+                        self.push_notification(buf[..n].to_vec());
+                        continue;
+                    }
                 }
             }
             if attempt + 1 == self.max_attempts {

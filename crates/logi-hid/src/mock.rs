@@ -690,6 +690,14 @@ impl Transport for SimulatedDevice {
         }
         Ok(0)
     }
+
+    fn simulate_sleep_reset(&mut self, reset_onboard: bool) {
+        self.spy_running = false;
+        self.spy_mapping = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0, 0];
+        if reset_onboard {
+            self.onboard_mode = true;
+        }
+    }
 }
 
 pub fn simulated_descriptor() -> DeviceDescriptor {

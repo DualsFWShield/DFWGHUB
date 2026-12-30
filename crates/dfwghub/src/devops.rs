@@ -48,6 +48,11 @@ pub trait DeviceOps: Send {
     fn onboard_full(&mut self) -> Result<Option<OnboardInfo>>;
     /// Force le mode hôte (0x8100 fn 1 [0x02]).
     fn set_host_mode(&mut self) -> Result<bool>;
+    /// Vide la file de notifications espion mises en tampon.
+    fn clear_spy_notifications(&mut self);
+    /// Simule une réinitialisation veille / reconnexion sur le périphérique simulé.
+    #[allow(dead_code)]
+    fn simulate_sleep_reset(&mut self, reset_onboard: bool);
 }
 
 impl<T: Transport + Send> DeviceOps for Device<T> {
@@ -157,6 +162,14 @@ impl<T: Transport + Send> DeviceOps for Device<T> {
 
     fn set_host_mode(&mut self) -> Result<bool> {
         Device::set_host_mode(self)
+    }
+
+    fn clear_spy_notifications(&mut self) {
+        Device::clear_spy_notifications(self);
+    }
+
+    fn simulate_sleep_reset(&mut self, reset_onboard: bool) {
+        Device::simulate_sleep_reset(self, reset_onboard);
     }
 }
 

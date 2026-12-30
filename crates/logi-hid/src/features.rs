@@ -1537,7 +1537,7 @@ impl<T: Transport> Device<T> {
         let Some(info) = self.client.feature(feature_id::MOUSE_BUTTON_SPY)? else {
             return Ok(false);
         };
-        self.client.request_raw(info.index, 1, &[0x00])?;
+        self.request_with_busy_retry(info.index, 1, &[0x00])?;
         Ok(true)
     }
 
@@ -1547,7 +1547,7 @@ impl<T: Transport> Device<T> {
         let Some(info) = self.client.feature(feature_id::MOUSE_BUTTON_SPY)? else {
             return Ok(false);
         };
-        match self.client.request_raw(info.index, 2, &[]) {
+        match self.request_with_busy_retry(info.index, 2, &[]) {
             Ok(_) | Err(Error::DeviceError { .. }) => Ok(true),
             Err(err) => Err(err),
         }
@@ -1559,7 +1559,7 @@ impl<T: Transport> Device<T> {
         let Some(info) = self.client.feature(feature_id::MOUSE_BUTTON_SPY)? else {
             return Ok(Vec::new());
         };
-        let reply = self.client.request_raw(info.index, 3, &[])?;
+        let reply = self.request_with_busy_retry(info.index, 3, &[])?;
         Ok(reply.data.into_iter().take(16).collect())
     }
 
@@ -1579,33 +1579,55 @@ impl<T: Transport> Device<T> {
         }
         let mut params = [0u8; 16];
         params[..mapping.len()].copy_from_slice(mapping);
-        self.client.request_raw(info.index, 4, &params)?;
+        self.request_with_busy_retry(info.index, 4, &params)?;
         Ok(true)
     }
 
-    /// Purge les rapports en attente puis attend une notification de l'espion
-    /// pendant au plus `timeout_ms`. Renvoie le masque d'emplacements appuyés
-    /// (0 = relâchement), ou `None` si le délai expire sans notification.
+    /// Dépile d'abord les notifications mises en tampon pendant d'autres
+    /// requêtes HID++, puis lit le transport en mode non bloquant (FIFO) et
+    /// attend au plus `timeout_ms` si rien n'est prêt. Propage les erreurs
+    /// de transport réelles au lieu de les avaler.
     pub fn spy_poll(&mut self, spy_index: u8, timeout_ms: i32) -> Result<Option<u16>> {
         let timeout_ms = timeout_ms.clamp(0, 1000);
+        // 1. Notifications espion préservées pendant les requêtes HID++ entrelacées.
+        while let Some(report) = self.client.pop_notification() {
+            if let Some(mask) =
+                parse_spy_notification(&report, self.client.device_index, spy_index)
+            {
+                return Ok(Some(mask));
+            }
+        }
         let mut buf = [0u8; 64];
-        // Purge non bloquante : les notifications déjà reçues (relâchements
-        // survenus pendant une commande) ne doivent pas être perdues.
-        let mut pending: Vec<u16> = Vec::new();
+        // 2. Vidange non bloquante FIFO : retourne le premier événement espion
+        //    et met les suivants en file d'attente pour ne perdre aucun clic/relâchement.
+        let mut first: Option<u16> = None;
         for _ in 0..16 {
             match self.client.transport_mut().recv(&mut buf, 0) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
-                    if let Some(mask) = parse_spy_notification(&buf[..n], self.client.device_index, spy_index) {
-                        pending.push(mask);
+                    if let Some(mask) =
+                        parse_spy_notification(&buf[..n], self.client.device_index, spy_index)
+                    {
+                        if first.is_none() {
+                            first = Some(mask);
+                        } else {
+                            self.client.push_notification(buf[..n].to_vec());
+                        }
                     }
+                }
+                Err(err) => {
+                    if let Some(mask) = first {
+                        return Ok(Some(mask));
+                    }
+                    return Err(err);
                 }
             }
         }
-        if let Some(last) = pending.last() {
-            // On ne garde que le dernier état : les notifications consécutives
-            // sont des états successifs du masque.
-            return Ok(Some(*last));
+        if let Some(mask) = first {
+            return Ok(Some(mask));
+        }
+        if timeout_ms <= 0 {
+            return Ok(None);
         }
         let started = std::time::Instant::now();
         loop {
@@ -1616,14 +1638,24 @@ impl<T: Transport> Device<T> {
             match self.client.transport_mut().recv(&mut buf, remaining as i32) {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
-                    if let Some(mask) = parse_spy_notification(&buf[..n], self.client.device_index, spy_index) {
+                    if let Some(mask) =
+                        parse_spy_notification(&buf[..n], self.client.device_index, spy_index)
+                    {
                         return Ok(Some(mask));
                     }
                     // Rapport sans rapport (keepalive, autre notification) : on continue.
                 }
-                Err(_) => return Ok(None),
+                Err(err) => return Err(err),
             }
         }
+    }
+
+    pub fn clear_spy_notifications(&mut self) {
+        self.client.clear_notifications();
+    }
+
+    pub fn simulate_sleep_reset(&mut self, reset_onboard: bool) {
+        self.client.transport_mut().simulate_sleep_reset(reset_onboard);
     }
 
     /// Force le mode hôte (logiciel) : fn 1 [0x02] de 0x8100. Sans effet si
@@ -1632,7 +1664,7 @@ impl<T: Transport> Device<T> {
         let Some(info) = self.client.feature(feature_id::ONBOARD_PROFILES)? else {
             return Ok(false);
         };
-        self.client.request_raw(info.index, 1, &[0x02])?;
+        self.request_with_busy_retry(info.index, 1, &[0x02])?;
         Ok(true)
     }
 
@@ -1641,7 +1673,7 @@ impl<T: Transport> Device<T> {
         let Some(info) = self.client.feature(feature_id::ONBOARD_PROFILES)? else {
             return Ok(None);
         };
-        let reply = self.client.request_raw(info.index, 2, &[])?;
+        let reply = self.request_with_busy_retry(info.index, 2, &[])?;
         Ok(reply.byte(0))
     }
 }
@@ -1759,5 +1791,43 @@ mod tests {
     fn labels_known_controls_and_falls_back() {
         assert_eq!(control_name(0x0050), "Left click");
         assert!(control_name(0xABCD).contains("ABCD"));
+    }
+
+    #[test]
+    fn spy_notifications_survive_interleaved_requests() {
+        use crate::protocol::{function_byte, REPORT_LONG, SW_ID};
+        use crate::transport::testing::ScriptedTransport;
+
+        let make_spy = |mask: u16| -> Vec<u8> {
+            let mut r = vec![0u8; 20];
+            r[0] = REPORT_LONG;
+            r[1] = 0xFF;
+            r[2] = 11;
+            r[3] = 0x00;
+            r[4..6].copy_from_slice(&mask.to_be_bytes());
+            r
+        };
+
+        let mut onboard_reply = vec![0u8; 20];
+        onboard_reply[0] = REPORT_LONG;
+        onboard_reply[1] = 0xFF;
+        onboard_reply[2] = 9;
+        onboard_reply[3] = function_byte(2, SW_ID);
+        onboard_reply[4] = 0x02;
+
+        let transport = ScriptedTransport::new([
+            make_spy(0x0010),
+            make_spy(0x0000),
+            onboard_reply,
+        ]);
+        let mut client = crate::client::Client::new(transport, 0xFF);
+        let reply = client.request_raw(9, 2, &[]).unwrap();
+        assert_eq!(reply.byte(0), Some(0x02));
+
+        let desc = crate::mock::simulated_descriptor();
+        let mut device = Device::new(client, desc);
+        assert_eq!(device.spy_poll(11, 0).unwrap(), Some(0x0010));
+        assert_eq!(device.spy_poll(11, 0).unwrap(), Some(0x0000));
+        assert_eq!(device.spy_poll(11, 0).unwrap(), None);
     }
 }

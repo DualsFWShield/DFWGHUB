@@ -5,6 +5,7 @@ use crate::error::Result;
 pub trait Transport {
     fn send(&mut self, report: &[u8]) -> Result<()>;
     fn recv(&mut self, buf: &mut [u8], timeout_ms: i32) -> Result<usize>;
+    fn simulate_sleep_reset(&mut self, _reset_onboard: bool) {}
 }
 
 pub struct HidTransport {
